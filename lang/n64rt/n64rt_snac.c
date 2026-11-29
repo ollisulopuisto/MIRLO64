@@ -39,7 +39,7 @@ int n64rt_snac_hw(void)
 void n64rt_snac_sync(void)
 {
     if (!n64rt_snac_hw()) return;
-    const u32 i2 = apf_interact_interact2_read();
+    const u32 i2 = apf_interact_interact3_read();
     const u8 menu = (u8)AN_PORTS(i2);
     const int want = menu != 0;
     if (want != s_on) {

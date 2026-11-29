@@ -86,6 +86,7 @@ hardware once the runtime has turned the pass-through on (COP0 register 7, bit 8
 
 | N64 physical address (through KSEG0 or KSEG1) | Block |
 |---|---|
+| `0x03F0_0000` | The RDRAM chips' registers (the runtime's: they read 0 and take writes; a game's start-up reads them, as `lwu` as well) |
 | `0x0430_0000` | MI (the registers repeat through the megabyte) |
 | `0x0440_0000` | VI |
 | `0x0450_0000` | AI |
@@ -115,8 +116,11 @@ The layout is the same for every game (`lang/mips/include/layout.h`):
 | `0x42D4_0000` | up to 64 KiB | The game's GameShark codes, a text file |
 | `0x42DD_0000` | 8 KiB | The runtime's `.data` as it was when the program started, which [Restart Game](#restart-game) puts back |
 | `0x4310_0000` | 64 KiB | The save-type database, `n64savedb.txt` |
-| `0x4340_0000` | up to 3 MiB | The Transfer Pak SD 1's Game Boy ROM |
+| `0x4311_0000` - `0x431F_FFFF` | up to 960 KiB | The GameShark cheat database, `gameshark.gsdz` (about 0.7 MB), loaded by the Pocket with the core's files ([The picker](#the-picker)) |
+| `0x42C7_0000` - `0x42CF_FFFF` | 576 KiB | The tail of the save states' block, which a state never reaches (the largest is `0x97_0000` bytes): the picker's picture and the list of codes it hands to the engine |
+| `0x4380_0000` (RDRAM) | 448 KiB | The picker's buffers and tables while it runs, before the game boots; zeroed when it leaves |
 | `0x4320_0000` | 2 MiB | The RDP's shadow plane, with the core's "Video settings: 32-bit" setting: a byte for each pixel of a 16-bit colour image, some of the low bits of its channels and a check of the pixel's 5551 word ([video_options.md](video_options.md)) |
+| `0x4340_0000` | up to 3 MiB | The Transfer Pak SD 1's Game Boy ROM |
 | `0x4370_0000` | 1 MiB | The RDP's hidden coverage plane: the other two coverage bits of each 16-bit word of RDRAM ([rdp.md](rdp.md)) |
 | `0x4380_0000` | 8 MiB | The N64's RDRAM |
 
@@ -171,6 +175,8 @@ A read of a save or Controller Pak slot is routed to PSRAM. The slots
 | 7 | Gameshark codes | no file at the start: the runtime opens one by path, read-only, at most 64 KiB | `0x06D4_0000` | `0x42D4_0000` |
 | 8 | Transfer Pak 1 | `.gb`, `.gbc`, optional, user-reloadable, at most 3 MiB | `0x0740_0000` | `0x4340_0000` |
 | 9 | Transfer Pak 2 | the same, for controller 2's pak | `0x06E0_0000` | `0x42E0_0000` |
+| 10 | Gameshark choice file | no file: the picker opens the game's `.gs` by path, writable (slot 7 is read-only); size_maximum 4 MiB, at most 64 KiB used | `0x0780_0000` | `0x4380_0000` (RDRAM) |
+| 11 | Gameshark cheat database | `gameshark.gsdz`, optional (a missing file is a size of 0), at most 960 KiB: loaded by the Pocket at every launch of the core | `0x0711_0000` | `0x4311_0000` |
 
 The Pocket loads the slots while the core waits, and reads the nonvolatile ones back into their files when the core
 quits: as many bytes as the slot's file size in the core's table. The runtime sets that size (`APF_BRIDGE.FILE_SIZE`)
@@ -187,7 +193,8 @@ back unchanged. The same notice, with its own text, refuses a core whose CPU lac
 `rtl/mips/mips_core.sv` executes the VR4300's instructions with 32-bit addresses: MIPS II, the 64-bit integers by
 levels (below), `eret`, `ll` / `sc`, the trap instructions, the cache instruction and COP1. `rtl/soc/mips_sys.sv`
 instantiates it with the boot ROM and these parameters. The CPU does the instructions a game uses, the 64-bit
-integer ones included (but `lld`, `scd` and the traps on a 64-bit operand, below); the runtime does none of them on its behalf.
+integer ones included (but `lld`, `scd` and the traps on a 64-bit operand, below); the runtime does none of them on its behalf,
+except `lld` and `scd`, which it does as a compare-and-swap (below).
 
 | Parameter | Value | Meaning |
 |---|---|---|
@@ -330,7 +337,11 @@ not have and the runtime does not ask for); the runtime checks at start-up that 
 is not, stops with a notice on the screen (as for a missing layout mark) and starts no game. It keeps no copy of a
 register's upper half, has no soft HI and LO and does no 64-bit instruction itself. What the CPU does not have is a
 Reserved Instruction, and a Reserved Instruction stops the game with a message on the UART like any exception the
-runtime does not handle: a trap instruction (`teq`, `tge` ...) on a 64-bit operand, `lld`, `scd`.
+runtime does not handle: a trap instruction (`teq`, `tge` ...) on a 64-bit operand. `lld` and `scd` are also a Reserved Instruction in the CPU,
+but the runtime's exception monitor does them: `lld` loads the doubleword and remembers its address and value, and the `scd` of that address
+stores only if the doubleword is still the value (a compare-and-swap, 1 in the register on success and 0 on failure), as a game's
+library that updates a 64-bit state in a loop of the two needs (a random number generator, its global constructors); only a doubleword-aligned
+address of the RDRAM through KSEG0 or KSEG1 is handled (`lang/n64rt/test/lld_game.S`, `sim/mips_soc/lld_check.sh`).
 
 ### The FPU
 
@@ -376,7 +387,7 @@ its operands and result; where the figure depends on the operands it is for the 
 | `cvt.w.d`, `trunc`, `round`, `ceil`, `floor` (`.w`, `.l`) of a double | 5 | 6 | 8 |
 | `add.d` / `sub.d` | 3 | 9 / 10 | 11 |
 | `mul.d` | 8 | 7 | 10 |
-| `div.d`, `sqrt.d` | 58 | 37, 36 | 37 |
+| `div.d`, `sqrt.d` | 58 | 37, 36 (with FPD64, `div.d` is 65, or 3 for a zero, infinite or NaN operand) | 37 |
 | `abs.d`, `neg.d`; `c.cond.d` | 1 | 4; 5 | 6 |
 | `lwc1`, `swc1` | 1 | 1 | 1 |
 | `ldc1`, `sdc1` | 1 | 2 (two words) | 2 |
@@ -393,20 +404,27 @@ conversions between S and D there, by the sum of operands of the same sign and t
 count of leading zeros, and by flushing the operands as they are read. Integer instruction cycles are unchanged.
 
 **FPD64** (`mips_core`'s parameter, `MIRLO_FPD64` in `mips_sys.sv`, off by default; with `FAST`; COP0 register 7's bit 26):
-`add.d`, `sub.d`, `mul.d`, `abs.d`, `neg.d` and `c.cond.d` are computed at 53 bits by `fpu_d64.sv` instead of as floats. The rules
+`add.d`, `sub.d`, `mul.d`, `div.d`, `abs.d`, `neg.d` and `c.cond.d` are computed at 53 bits by `fpu_d64.sv` instead of as floats. The rules
 are the single-precision path's: an input below the normals is a zero of its sign, arithmetic rounds to nearest even with an
 unbounded exponent (whatever FCR31's rounding mode is) and then a result below the normals is a zero and one above them
 infinity, a NaN result is the default one (`0x7FF7FFFF_FFFFFFFF`, the single's `0x7FBFFFFF` in a double's fields), no
-exceptions and no cause or flag bits; a compare is exact on the flushed values. `div.d`, `sqrt.d` and every conversion
+exceptions and no cause or flag bits; a compare is exact on the flushed values. `sqrt.d` and every conversion
 (`cvt.s.d`, `cvt.d.w`, `cvt.d.l`, the round / trunc / ceil / floor and `cvt` to `.w` and `.l`) stay on the datapath above, a double
 taken to a float and back. The unit is a few small pieces used over and over: one 57-bit adder, a shifter on its accumulator
 (by 8 or 1 bits, right with the shifted-out bits jammed into a sticky bit, or left), and one 26 x 26 multiplier (a DSP block)
-for the product in four pieces. The cycles the instruction is in M: `add.d` and `sub.d` 8 + a step per 8 bits (and one per bit
+for the product in four pieces; `div.d` has a second 57-bit adder and a remainder register of its own, a restoring division that
+finds a bit of the quotient a cycle (56 steps, then the same normalisation and rounding), with the result's sign, a zero divisor (infinity), 0 / 0 and
+inf / inf (the default NaN) and x / inf (zero) as the rules above. The cycles the instruction is in M: `add.d` and `sub.d` 8 + a step per 8 bits (and one per bit
 of the remainder) of the exponents' difference + the same for the cancellation of a difference (a sum: none), `mul.d` 13,
-`abs.d` and `neg.d` 3, a compare 3 (6 when the exponents are equal); a special operand is the result at once (3). The VR4300's
-are 3 (add, sub) and 8 (mul). `sim/n64/fpd64.h` is the model of it (and the host's own doubles check the model: `sim/fpd64`).
+`div.d` 65 at most, `abs.d` and `neg.d` 3, a compare 3 (6 when the exponents are equal); a special operand is the result at once (3). The VR4300's
+are 3 (add, sub), 8 (mul) and 58 (div). `sim/n64/fpd64.h` is the model of it (and the host's own doubles check the model: `sim/fpd64`).
 
 ### Address translation
+
+A 64-bit address in the xkphys, as a game's `io_read` / `io_write` use to reach the RCP (Status.KX set, the base register's upper word
+`0x9000_0000` for uncached or `0x9800_0000` for cached, its lower word below `0x2000_0000`), reaches its physical address as KSEG1 or KSEG0 does
+(two flip-flops loaded in D and a few bits of the address mux in E; `lang/mips/test/xkphys_test.c`). Any other xkphys address is an address
+error as before.
 
 The CPU has the VR4300's TLB (`TLB_EN`): 32 entries, each a pair of pages of 4 KiB to 16 MiB (PageMask), fully associative
 on VPN2 and the ASID (a global entry matches any), with the Valid, Dirty, Global and C fields of EntryLo0 and EntryLo1, in
@@ -573,8 +591,17 @@ no matter to it) and loads the ROM as its two builds do, whatever the size of th
 * the ELF build finds an ELF file in the ROM (the first 256-byte boundary from ROM `0x1000` on that holds `\x7FELF`),
   puts every `PT_LOAD` segment's file bytes at its virtual address (32-bit or 64-bit, big endian; the RDRAM is cleared
   first, so the rest of a segment is zeros) and enters at the ELF's entry point. A segment that is not 8-byte aligned,
-  whose file offset is odd, that does not fit the RDRAM or is past the end of the ROM, and an ELF the boot code would
-  decompress with a function of its own (the compressed-segment format), stop the boot with a message. What it leaves:
+  whose file offset is odd, that does not fit the RDRAM or is past the end of the ROM stop the boot with a message.
+  A compressed ELF (libdragon's `n64elfcompress`: a `PT_N64_DECOMP` segment with the decompression code, and each
+  `PT_LOAD` it compresses marked `PF_N64_COMPRESSED`, `p_vaddr` the place of the raw stream, `p_paddr` the program's, `p_filesz`
+  the compressed size) is unpacked as the IPL3 does: the stream is copied to `p_vaddr`, decompressed in place to `p_paddr`
+  (`lang/n64rt/n64rt_unpack.c`, no allocation, never writing ahead of what it has not read) and what is left of the stream
+  outside the program is zeroed. The three levels are known: 1 LZ4, 2 aPLib, 3 Shrinkler, told apart by the constants of the
+  `PT_N64_DECOMP` segment's code (aPLib 32000 and 1280, Shrinkler 1026 and 1538, LZ4 255 and none of the others); an unknown
+  one, a damaged stream (the decoders never leave their buffers), and segments that do not fit the RDRAM stop the boot with a
+  message. A `PT_N64_DECOMP` with a virtual address other than 0 is loaded as a segment of its own. In the SoC's simulation a
+  600 KB program is unpacked in 74 ms with LZ4, 172 ms with aPLib and 0.98 s with Shrinkler (0.13, 0.30 and 1.7 s a MiB of output),
+  and the runtime grows by about 6 KiB. What it leaves:
   DMEM's first 16 bytes are the boot flags -- the RDRAM's size, a random word, then as one word the ROM type, TV type,
   reset type and console type as bytes (0, the header's region, 0, 0), then the ELF's offset in the ROM in 256-byte pages
   in the upper half -- and the rest of DMEM and all of IMEM are 0; the boot words at `0x8000_0300` are not written; the
@@ -766,7 +793,8 @@ kind, `mf_patch`, replaces a hand-written float-matrix conversion that reads a d
 - **DPC**: reads come from the RDP's registers; writes of DPC_START, DPC_END and DPC_STATUS are forwarded to them.
   DPC_CLOCK is a 24-bit counter of system clocks, cleared by DPC_STATUS bit 9; it reads 0 with a CIC-6105 boot code,
   as on those consoles. The busy counters read 0.
-- **PI**: PI_DRAM_ADDR is 24 bits and PI_CART_ADDR 32, both even; a DMA leaves them past what it moved; PI_RD_LEN
+- **PI**: PI_DRAM_ADDR is 24 bits and PI_CART_ADDR 32, both even; a DMA leaves them past what it moved, and while the engine works PI_DRAM_ADDR reads the
+  address it has got to (its end less the words PI_*_LEN still has, rounded to 8: a library that decompresses in place while its DMA goes on reads it); PI_RD_LEN
   reads `0x7F`, and PI_WR_LEN `0x7F` after a DMA into the RDRAM. The other registers read back what was written.
   A DMA into the RDRAM from where nothing answers (past the ROM's end, or outside the ROM and domain 2) gets the open
   bus, each half word the low half of its own address (`0x1FFF_E000` reads `E000 E002 E004 ...`): the RDRAM is written,
@@ -776,7 +804,9 @@ kind, `mf_patch`, replaces a hand-written float-matrix conversion that reads a d
   and ROM (`0x0500_0000` - `0x07FF_FFFF`): nothing answers on the cartridge's bus, and a read gets the address's low
   half twice (`0x0500_0508` reads `0x0508_0508`), which is how software finds that no drive is there. RDRAM past the
   game's memory, below the RCP: a load is 0, as software that sizes the memory itself expects. A page that a TLB entry
-  maps onto no memory (libultra maps `0xC000_0000` onto a development board's debug port): the same.
+  maps onto no memory (libultra maps `0xC000_0000` onto a development board's debug port): the same. The cartridge's
+  bus past what the hardware answers (`0x1400_0000` - `0x1FBF_FFFF`): a store is ignored, as the ROM does, whatever its
+  width -- the console takes no exception for it, and a game that computes a stray pointer into that range goes on.
 - **Elsewhere**: the unused parts of the bus read 0, and writes to them are ignored.
 
 ## The RCP's blocks in hardware
@@ -795,7 +825,12 @@ instruction.
 
 ### MI
 
-MI_MODE's bits, MI_VERSION (`0x0202_0102`), MI_INTR and MI_MASK with its set / clear pairs are as the console's. SP is
+MI_MODE's bits, MI_VERSION (`0x0202_0102`), MI_INTR and MI_MASK with its set / clear pairs are as the console's.
+MI's repeat mode works: after MI_MODE is written with its init bit (bit 8) and n - 1 in bits 6:0, the next doubleword the CPU stores to the
+RDRAM is written over n bytes (up to 128, the address advancing a word each time) and the init bit clears itself, as the console's does (a game's
+library fills memory with it and tests it at start-up). `rcp_mi.sv` gives the init bit and the count to `cpu_port.sv`, which makes the repeated
+writes on its SoC-clock side, where the store FIFO's head is made (a 2-bit state, a 7-bit counter and the two held words); nothing is in `mips_core`.
+A first store that is a word at an odd address ends the mode and is a store as ever (`lang/mips/test/mirepeat_test.c`). SP is
 the RSP's interrupt as it is. VI is set by the VI's V_INTR, DP by the RDP's SYNC FULL, AI and SI by their blocks, PI by
 the engine. The game clears VI with a write to VI_CURRENT, AI with one to AI_STATUS, SI with one to SI_STATUS, PI with
 bit 1 of PI_STATUS and DP with MI_MODE's bit 11, each in the cycle of the store. The runtime can set and clear bits
@@ -825,6 +860,17 @@ with the CPU.
 Between copies the engine also does the game's own word accesses to the cartridge: a read of the ROM (the word at
 1 MiB plus the offset), and a read or write of domain 2 at the save's memory plus the offset's low 17 bits. With
 `MONITOR.PI2` bit 0 set (a FlashRAM), a read of domain 2 is the status word and a write goes nowhere.
+
+**An audio task waits for the engine** (`mirlo_mips.sv`, `sp_hold`). A game's audio manager asks for the cartridge's sample data (a few
+hundred bytes to a kilobyte a voice) and starts the RSP's audio task without waiting for the copies: on the console they are over in tens of
+microseconds. Here the engine goes behind the RDP, the RSP and the scan-out for the SDRAM and a kilobyte can take a millisecond, so the
+task's microcode could decode what the copy had not yet brought -- the old samples with the new ones after them, a burst of full-scale noise
+(the crackle of a square-wave instrument). The write of SP_STATUS that clears halt is therefore held, for a task whose type (the OSTask word
+the RSP's DMA left at DMEM 0xFC0) is audio, while the engine copies or has copied in the last 0.5 ms (the copies of a game's PI queue follow
+one another within a few hundred microseconds), and for 4 ms at most; the timers count ticks of the uptime's bit 12 (65 us). The CPU is not
+stopped (the write is taken); a read of SP_STATUS meanwhile finds the RSP halted; a write that sets halt drops the held one. Graphics tasks are
+not held. In a Mega Man 64 market about half of the audio tasks started with copies under way; none does now (checked on two states, by
+replaying each task against the RDRAM as it was when the RSP read it).
 
 ### VI
 
@@ -871,6 +917,14 @@ than 256 words (5.3 ms), so AI_LEN and the interrupts lead the heard audio by th
 phase accumulator in Q16 source frames and one multiplier shared by the two channels:
 `out = prev + ((next - prev) * (phase >> 1) >> 15)`. With nothing to play it writes silence for an eighth of a second to
 hold the FIFO's lead and then stops; the FIFO is primed with silence when the next sound starts.
+
+The Pocket's core (`AI_LP`, `mirlo_mips`'s parameter; the benches have it off unless `EXTRA_DEFS=+define+SIM_AI_LP=1`) then passes each
+sample through a low-pass for the console's output stage, which Nintendo's audio guide says is designed for 32 kHz: two stages of
+`y = (x0 + 2 x1 + x2 + 2) >> 2`, the binomial 1-4-6-4-1 / 16 (12 dB down at 12 kHz, 24 at 16, a null at 24), one adder, a block RAM for the
+memories and some ten clocks a sample (from rest after silence). A game at 22 kHz has its images above 11 kHz: the linear interpolation lets them through (in a
+recording of the Pocket against a reference of the same music, 12 dB above its level at 11 - 16 kHz and 30 above 20 kHz), and the sharp edge
+of a square-wave instrument is a click that the console's analog filter does not let through. With the filter the bands of the recording from 2 to
+16 kHz are the reference's within 3 dB (above it is lower), and the clicks (second-difference spikes of more than 6 times the local mean) fall from 113 to 10 a second.
 
 libultra's audio manager hands a buffer over once a retrace, when the audio task of the retrace before has ended -- after
 the graphics task under way has yielded to it -- and sizes the next by what AI_LEN says is left. A hand-over that comes
@@ -1056,28 +1110,46 @@ The same setting's values 4, 5 and 6 (Transfer Pak SD P2, Transfer Pak SD P1P2, 
 
 ### GameShark codes
 
-The setting "Expansion Pak/Gameshark" with the codes on (the other half of that list; off by default) makes the runtime run the game's GameShark codes (`lang/n64rt/n64rt_cheat.c`,
-`n64rt_gs.c`). They are a text file on the SD card, in `Assets/n64/common/gameshark/`, named after the cartridge: its four-character ID
-(ROM `0x3B..0x3E`: `NSME`, the game's code and its region) and, for a revision whose addresses differ, its version byte in decimal:
-`NSME.1.txt` is tried first, then `NSME.txt`. Every line that is a code is run, in the file's order, in every video field, as a GameShark does
-from its hook on the vertical retrace: there is no choosing among them (the file holds the codes to run). `n64rt_gs.h` has the format
-(`80123456 0063  a description`; lines that are not a code and `#`, `;` and `//` comments are skipped) and the types: `80`/`81` (8- and 16-bit
-writes), `A0`/`A1`, `D0` to `D3` (the next line runs if the byte or half-word at the address is, or is not, the value), `50` (the repeater), and
-`F0`/`F1` (as `80`/`81`). The GS button's `88` and `89` and the types that are not known are skipped. A write that would not change a value is not made;
-one that does is made visible to the game's data cache, and the instruction cache is dropped in the field if any did. With 4 MiB of RDRAM (the
-Expansion Pak setting off) writes above it are ignored. `lang/n64rt/test/gs_host.c` tests the parse and the codes on the host.
+With "GameShark" chosen in the setting "Expansion Pak/Gameshark" (the list's values 2 and 3, `INTERACT1[25]`) the runtime shows the **picker** before the game starts, and the codes the player
+Starts in it are what the cheat engine runs. Nothing else chooses codes: a game runs none when GameShark is not chosen (the picker is not run and the start is what it was), when B was
+pressed in the picker, or when no cheat was chosen.
 
-The file is read by the Pocket at the runtime's request, with the bridge's target commands (`APF_BRIDGE`, [control.md](control.md)); the
-core's hardware already has them. The runtime writes the open command's parameter struct (the path, 256 bytes, then the flags and the size,
-0) at `0x42D3_0000`, sets `SLOT_ID` to 7 and `RAM_DATA_ADDRESS` to it, and writes `REQUEST_OPENFILE`; the Pocket reads the struct from the
-SDRAM through the bridge and opens the file. Then `DATA_OFFSET` 0, `TRANSFER_LENGTH` the file's size (`FILE_SIZE`), `RAM_DATA_ADDRESS` `0x42D4_0000` and
-`REQUEST_READ`. Each command's end is `STATUS`; the result is `COMMAND_RESULT_CODE` (0 done; the Pocket answers 4 for a path it does not find).
-**The path has to start with a slash and be the card's own** (`/Assets/n64/common/gameshark/NSME.txt`): measured on a Pocket, the same path
-without the slash, relative to `common/`, to `n64/common/` or alone, all fail with 4.
+**The engine** (`lang/n64rt/n64rt_cheat.c`, `n64rt_gs.c`): the list the picker built (`n64rt_gsact.h`: in SDRAM at `0x4318_8000`, taken when the game's start sets the engine up; no file is read for it) is run in
+every video field, in order, as a GameShark does from its hook on the vertical retrace. `n64rt_gs.h` has the format (`80123456 0063  a description`) and the types: `80`/`81` (8- and 16-bit writes),
+`A0`/`A1`, `D0` to `D3` (the next line runs if the byte or half-word at the address is, or is not, the value), `50` (the repeater), and `F0`/`F1` (as `80`/`81`). The GS button's `88` and `89` and the
+types that are not known are skipped. A write that would not change a value is not made; one that does is made visible to the game's data cache, and the instruction cache is dropped in the field if any
+did. With 4 MiB of RDRAM (the Expansion Pak setting off) writes above it are ignored. Up to 2,048 codes. What it does is written to a status file, `Saves/n64/common/<ROM name>.gslog`, after the first
+field, after 10 s and after a minute: the number of codes and of fields, the writes that changed a value, and the RDRAM's value at each of the first codes' addresses (a way to see what the codes do on a
+Pocket with no cable). `lang/n64rt/test/gs_host.c` tests the parse and the codes on the host and `gsfile_host.c` the file's path.
 
-The setting is looked at in every field (a box that is on and has no codes loads the file; off drops them) because the Pocket does
-not send a setting to the core at a fixed time. A setting's `address` in `interact.json` has to be one no other setting has: the setting
-table's n = 8, `0x1000_0120`, is the Start macro's, and a second setting there overwrote the first (the codes were never on).
+**The file**, `Saves/n64/common/<the ROM's name without its extension>.gs` (`n64rt_gsfile.h`; the ROM's path is what the Pocket answers to `REQUEST_GETFILE` for the data slot 0), is the choice
+remembered: the picker reads it when it opens, to show the cheats already chosen, and writes it when the player leaves with Start or B. The Game Shark core (`tortuga.gameshark`) writes and reads the same
+file. It is text, the cheats on with a `#` line before each that has its name and its codes under it, one in a line (a code with options has the chosen option's value in place of the code's), written
+as long as the file was (comment lines after the choice) because a Pocket that does not shorten a file must not keep a tail of old cheats. A file written by hand reads too.
+
+#### The picker
+
+`n64rt_gspick.c`, called from `loader/main.c` once the ROM is known, so it comes at the start of the core and again at "Restart Game", which runs `main()` again. The game is found in the cheat database, `Assets/n64/common/gameshark.gsdz` (the Game Shark database project's format 2: an index of 20 bytes a game, sorted by the ROM header's two CRC words and country byte, and each game's block of cheats as one zlib stream, about 0.7 MB for some 800 games), by those three. It is a data slot with a file name (11), like the save-type database: the Pocket loads it into the SDRAM with the core's files at every launch of the core (about 2 s at the Pocket's 1 MB/s), and the picker reads it in place -- the binary search of the index in memory, then the game's block inflated into 64 KiB of the RDRAM (`gsdz/`: the project's reader and tinf, the zlib-licensed inflate, `NOTICE`; 2.4 KB of code, 1.4 KB of stack, no window) -- so no command of the Pocket is made for it and nothing can fail at a Load Game but the file's absence, which is a size of 0 in the Pocket's table and shows "The cheat database is not loaded." Nothing writes the range: not the save states (they end at most `0x97_0000` bytes into their block), not the restart's snapshot, not the game's boot, and "Restart Game" does not reload it (the Pocket does at a launch). The list is a text screen of 39 x 17 characters (margins of 3 pixels at the
+sides and 8 lines above and below) on the scan-out's CSR framebuffer (320 x 240, at `0x4313_8000`). A cheat's row that does not fit in the window scrolls smoothly while the cursor is on it (35 pixels a second
+to the end of the text after 1 s, 2 s there, back at the same speed, again; the cursor moving starts it over: `n64rt_gsscroll.h`, host-tested by `test/gsscroll_host.c`); the other rows are cut.
+
+The buttons are read as the N64 controller is (`n64rt_pad_map`, through `n64rt_gspad.h`, host-tested by `test/gspad_host.c`), so the Controls menu's mapping and the core's Start, C-button and R-modifier
+settings are the player's own: **D-pad or stick** (the Pocket's D-pad, the N64's D-pad setting, the left or the right analog stick with the "Stick dead zone", one move for a diagonal, repeating while held): up and
+down move through the cheats, left and right change the option of a cheat that has one; **L or Z** (the same): a page up; **R**: a page down; **A**: on and off; **C-down** (the Pocket's Select): all off;
+**Start**: save the choice and play **with** its cheats; **B**: save the choice and play **without** cheats (to remember the choice without using it this time). Saving is only done if something changed, with the same
+commands as the Game Shark core (`OPENFILE` with the create and set-size flags into the writable data slot 10, then `WRITE`; the Pocket's Start key always counts, whatever the "Start button" setting does with it).
+The N64 has no X, Y or Select: X and Y are C-right and C-left, and do nothing here. The last lines of the screen are the legend ("Start: play w/ cheats B: play no cheats", the D-pad and stick, the other buttons). A game with no entry in the database, or no database, shows that and starts by itself
+after 3 s or at A, B or Start, with no cheats. If the write fails, the screen says so and the same key again plays without the file.
+
+Every target command of the picker (the .gs's open, read and write, and the ROM's path) is tried once and given 500 ms (a well Pocket answers in tens of milliseconds: GETFILE in 20; a write to the card is given 2 s): the screen says at once what the Pocket answered. After a write the picker reads the file back (the slot opened again), counting its codes: "N codes saved" on the screen means that the file holds them, and a count that
+differs is an error shown at the top. Start then hands the codes to the engine from the picker's own list (the file as the engine's parser reads it); the picture goes black when the picker returns and stays so until the
+game's first frame (the scan-out is not switched off). What the game's clock sees: the SoC's uptime and the game CPU's Count run from the core's launch, so a wait in the picker would make the game start "older". The start therefore puts Count back by the picker's whole time (`n64rt_os_count_rewind`, only when the picker ran: every other start, and a Restart Game without the picker, is untouched). What else counts from the uptime: the runtime's own OSTime and timers (`n64rt_time`: only in a build without `N64RT_OWN`, which is not the shipped one: the game's own libultra reads Count), the audio sweeps' ticks (from the game's start, above), the field and DPC clocks (set when the game's video starts or its RDP is cleared) and the restart's and the Transfer Pak's timeouts (differences). The engine drops the one instruction cache line of a word a code changed (a hit invalidate), not the whole cache. The picker's tables are in the SDRAM above, not in the runtime's `.data` and `.bss`; it turns the save-state flag off while it runs.
+`lang/n64rt/test/gsdb_host.c` tests the database and file code on the host and `sim/mips_soc/gspick_check.sh` the whole thing on the SoC with a pad script.
+
+The picker's files are moved by the Pocket at the runtime's request, with the bridge's target commands (`APF_BRIDGE`, [control.md](control.md)); the core's hardware already has them. The runtime writes the open command's parameter struct (the path, 256 bytes, then the flags and the size) at
+`0x42D3_0000`, sets `SLOT_ID` and `RAM_DATA_ADDRESS` to it, and writes `REQUEST_OPENFILE`; the Pocket reads the struct from the SDRAM through the bridge and opens the file. Then `DATA_OFFSET`, `TRANSFER_LENGTH`, `RAM_DATA_ADDRESS` and `REQUEST_READ` or `REQUEST_WRITE`.
+Each command's end is `STATUS`; the result is `COMMAND_RESULT_CODE` (0 done; the Pocket answers 4 for a path it does not find). **The path has to start with a slash and be the card's own** (`/Saves/n64/common/Some Game (U).gs`): measured on a Pocket, the same path
+without the slash, relative to `common/`, to `n64/common/` or alone, all fail with 4. A setting's `address` in `interact.json` has to be one no other setting has: the setting table's n = 8, `0x1000_0120`, is the Start macro's, and a second setting there overwrote the first (the codes were never on).
 
 ### Save states
 
@@ -1286,7 +1358,7 @@ synthesis at its fast effort, and a placement effort multiplier of 10. The fitte
   address pins kept their output registers.
 - `fails.sh` groups the failing endpoints of a finished fit; `entity_table.py`, `cmp_entities.py` and `map_table.py`
   tabulate area by entity from the fitter's and the synthesis reports; the `vqm_*.py` scripts inspect a post-fit
-  netlist; `rdp_regress.sh` and `soc_regress.sh` run the RDP's and the SoC's simulations.
+  netlist; `rdp_regress.sh` and `soc_regress.sh` run the RDP's and the SoC's simulations. The decompressors of the compressed ELF (`lang/n64rt/n64rt_unpack.c`) are checked on the host by `lang/n64rt/test/unpack_check.py` (the ROMs' streams, and with `--rawcomp` a program compressed again at the three levels and synthetic streams, with the address and undefined-behaviour sanitisers).
 
 ## Simulation and tests
 
@@ -1324,6 +1396,7 @@ switches, all environment variables (the first lines of `tb_soc.cpp` list them):
 | `RSPDUMP=<dir>` (`RSPDUMP_AUDIO=1`) | the graphics (and audio) tasks with the RDRAM, for `sim/rsp` and `rsp_replay` |
 | `CKPT=<dir>,<n>` | a copy of the run left waiting every n fields, to be run on from with other options |
 | `NOLOAD=1` | nothing loaded: the boot ROM's serial boot |
+| `RAMDUMP=<file>`, `RAMDUMP_AT=<pc>` | the RDRAM written out when the game CPU first retires at `<pc>` (an ELF's entry), and the run stops: `sim/mips_soc/elf_unpack_check.sh OBJ_DIR ROM...` compares it with the image the host reference (`lang/n64rt/test/unpack_ref.py`) makes of a libdragon ELF ROM, compressed or not |
 | `SS_SAVE=<field>`, `SS_OUT`, `SS_EXIT=1` | the Pocket asks for a save state at that field; the state is read out into the file (`<-o dir>/state.bin`) and the run ends, if asked |
 | `SS_LOAD=<file>`, `SS_LOAD_AT=<field>` | the Pocket copies a state in at that field (60) and asks for its load (`SS_BRIDGE=1`: through the bridge's port, a word at a time) |
 | `+gbcart=<rom.gb>` | a cartridge in the slot (a plus argument) |
@@ -1343,6 +1416,7 @@ C library (`make -C lang/mips -f lib.mk VARIANT=game`) and are run as
 | `int64_test`, `ddiv64_test` | The 64-bit levels against a table; `ddiv(u)` and `div(u)` against a table of exact quotients and remainders (`ddiv64_vec.py`) |
 | `ualn_test` | `ldl`, `ldr`, `sdl`, `sdr` at every byte address (cached, uncached, mapped, on either TLB), in delay slots and behind stores to the same doubleword, block moves at every alignment, and their cost |
 | `n64win_test`, `mon_test` | The RDRAM window and its trap; the monitor level beside a game's own handler |
+| `xkphys_test`, `mirepeat_test` | The xkphys addresses of `io_read` / `io_write` (Status.KX), and MI's repeat mode (the stores after MI_MODE, the counts, the odd word that ends it); `sim/mips_soc/lld_check.sh` checks the runtime's `lld` / `scd` on the whole SoC, and `sim/mips_soc/cartwr_check.sh` its taking of a store to the cartridge's bus past the ROM (`lang/n64rt/test/cartwr_game.S`) |
 | `tlbram_test`, `tlbmon_test`, `tlbgame_test`, `tlbpg_test` | Each is one program that runs the checks for the CPU it finds (COP0 23), the tables' or the VR4300's own TLB (`<name>_real.c`). On the translation tables' CPU: the tables; the game's TLB instructions; TLB exceptions delivered to the game; the fetch page registers (each says SKIPPED on a CPU with neither). On the real TLB: `tlbram_test`, the seven page sizes, the micro-TLBs, every register of the TLB exceptions and their vectors, `tlbp`, `tlbr`, Index, Wired, Random, the caches, `0x6000_0000`; `tlbmon_test`, the game's own TLB instructions with the monitor (no trap); `tlbgame_test`, its refill and general handlers; `tlbpg_test`, the cached fetches from mapped pages |
 | `tlbint_real_test` | An interrupt that comes while a fetch from a page no entry names is in M: it goes to the general vector (never the refill vector), with the fault coming again afterwards |
 | `tlbdev_test` | A page onto a device or past the RDRAM: the monitor's entry and COP0 22, the 4 MiB setting, the game's exceptions first, every range the game maps, the game's view |
@@ -1356,7 +1430,7 @@ C library (`make -C lang/mips -f lib.mk VARIANT=game`) and are run as
 | `padtest` | The controllers on the screen (previous section) |
 
 `tools/ai_check.py` runs the resampler's algorithm over the frames the AI fetched (the bench's `AILOG=<file>`) and
-compares the output sample for sample.
+compares the output sample for sample (`--lp`: with the output low-pass of the Pocket's core, which the model applies too).
 
 ### The CPU alone: `sim/mips`
 
@@ -1383,14 +1457,14 @@ that acknowledges it: the interrupts come in the middle of FPU operations, which
 each). `TB_RETLOG=1` prints the cycle, the address and the word of every retired instruction, and `fpu_cycles.py [--bench
 obj_dir/Vmips_core]` runs a ROM of blocks between markers and prints what every COP1 instruction, and the multiplies, divides, loads,
 stores and branches, cost in cycles (the table in "The FPU").
-`gen_rand_fpu_rom.py SEED out.z64 N d64` writes double programs for a core with FPD64 (`TB_FPD64=1`; the model does the doubles exactly), and
+`gen_rand_fpu_rom.py SEED out.z64 N d64` writes double programs, divisions included, for a core with FPD64 (`TB_FPD64=1`; the model does the doubles exactly), and
 `fpd64_rom.sh <out.z64>` builds `lang/mips/test/fpu_d64_test.c` for the same (the failures in `fails`).
 
 ### Single blocks
 
 - `sim/fpd64`: `build.sh`, then `obj_dir/Vfpu_d64 [millions of operands per operation] [seed]`: the double unit alone against its
   model (`sim/n64/fpd64.h`) and the model against the host's IEEE doubles, on a grid of the special values and random operands made to
-  cancel, tie and overflow, with the cycles each operation took.
+  cancel, tie and overflow (division with exact quotients and the smallest normal's boundary too), with the cycles each operation took.
 
 - `sim/ai`: `build.sh`, then `obj_ai/tb_ai [handler latency us]`: the AI's queue and interrupt, the third buffer
   dropped, the reader's lead, and a driver that queues its next buffer from the interrupt.

@@ -26,10 +26,14 @@ module rcp_mi #(parameter bit PI = 0, parameter bit PI2 = 0, parameter bit ROM64
     input  wire  [23:0] io_adr,
     input  wire  [31:0] io_wd,
     input  wire  [3:0]  io_be,
-    output wire         io_ack
+    output wire         io_ack,
+    output wire         rep_on,
+    output wire  [6:0]  rep_cnt,
+    output wire         rep_done
 );
 assign intr = 0; assign mask_o = 0; assign pi_busy = 0; assign pi_cnt = 0; assign line = 0;
 assign d_ps = 0; assign d_req = 0; assign d_we = 0; assign d_adr = 0; assign d_sel = 0; assign d_wdata = 0; assign io_ack = 0;
+assign rep_on = 0; assign rep_cnt = 0; assign rep_done = 0;
 always_comb w_rd = 0;
 endmodule
 `default_nettype wire

@@ -46,10 +46,10 @@ SV
 ;;
 video) cat > top.sv <<SV
 module ooc_video (input wire clk, rst, clk_vid, rst_vid, enable, input wire [25:0] vi_origin, input wire vi_il, output wire vblank, input wire [11:0] vi_width, input wire vi_px32,
-    input wire vi_black, vi_pal, output wire tv_pal, input wire gamma, vi_aa, vi_divot, vi_dedither, input wire [4:0] crop_v, input wire [1:0] crop_l, crop_r,
+    input wire vi_black, vi_pal, output wire tv_pal, input wire gamma, vi_aa, vi_divot, vi_dedither, vi_deblur, vi_out32, input wire [4:0] crop_v, input wire [1:0] crop_l, crop_r,
     input wire [8:0] vi_lines, input wire [9:0] vi_px0, vi_pw, input wire [7:0] vi_y0, input wire [8:0] vi_rows, input wire [10:0] vi_xs, input wire [11:0] vi_ys, input wire [10:0] vi_nw,
     output wire m_valid, output wire [23:0] m_addr, output wire m_urgent, input wire m_ready, m_rvalid, input wire [31:0] m_rdata, output wire vi_line, vi_frame, vi_latch,
-    output wire [7:0] vga_r, vga_g, vga_b, output wire vga_hsync, vga_vsync, vga_de, vga_skip);
+    output wire [7:0] vga_r, vga_g, vga_b, output wire vga_hsync, vga_vsync, vga_de, vga_skip, vga_woven);
     n64_video #(.ORIGIN_MASK(24'hFFFFFF), .N64FB(1'b1)) video (.osd_en(1'b0), .no_weave(1'b0), .fps_en(1'b0), .osd_val('0), .*);
 endmodule
 SV
@@ -59,12 +59,9 @@ rdpw) cat > top.sv <<SV
 module ooc_rdpw (input wire clk, rst, dither_off, shadow_en, input wire cmd_valid, output wire cmd_ready, input wire [31:0] cmd_data,
     output wire m_cmd_valid, input wire m_cmd_ready, output wire m_cmd_we, output wire [31:0] m_cmd_addr,
     output wire m_wdata_valid, input wire m_wdata_ready, output wire [31:0] m_wdata, output wire [3:0] m_wdata_we,
-    input wire m_rdata_valid, input wire [31:0] m_rdata, output wire [31:0] rdp_sync, output wire mon_dp, output wire rdp_idle, output wire rdp_tmem_busy,
-    output wire sr_valid, input wire sr_ready, output wire [19:0] sr_addr, output wire [8:0] sr_len, input wire sr_rvalid, input wire [31:0] sr_rdata,
-    output wire sw_valid, input wire sw_ready, output wire [19:0] sw_addr, output wire [31:0] sw_data, output wire [3:0] sw_be, output wire sw_last);
+    input wire m_rdata_valid, input wire [31:0] m_rdata, output wire [31:0] rdp_sync, output wire mon_dp, output wire rdp_idle, output wire rdp_tmem_busy);
     wire [31:0] rdp_addr;
-    rdp_top rdp (.clk, .rst, .dither_off, .shadow_en, .sr_valid, .sr_ready, .sr_addr, .sr_len, .sr_rvalid, .sr_rdata,
-        .sw_valid, .sw_ready, .sw_addr, .sw_data, .sw_be, .sw_last, .cmd_valid, .cmd_ready, .cmd_data, .m_cmd_valid, .m_cmd_ready, .m_cmd_we, .m_cmd_addr(rdp_addr),
+    rdp_top rdp (.clk, .rst, .dither_off, .shadow_en, .cmd_valid, .cmd_ready, .cmd_data, .m_cmd_valid, .m_cmd_ready, .m_cmd_we, .m_cmd_addr(rdp_addr),
         .m_wdata_valid, .m_wdata_ready, .m_wdata, .m_wdata_we, .m_rdata_valid, .m_rdata,
         .sync_count(rdp_sync), .sync_ev(mon_dp), .load_count(), .unknown_ops(), .idle(rdp_idle), .tmem_busy(rdp_tmem_busy));
     // (rtl/soc/mirlo_mips.sv: the address bits it reads, the hidden plane's remap; the load and unknown counters are not read)
@@ -125,6 +122,7 @@ esac
   [ $unit = cpu ] && echo 'set_instance_assignment -name MUX_RESTRUCTURE OFF -to "mips_sys:sys"'
   [ $unit = fpd ] && echo 'set_global_assignment -name MUX_RESTRUCTURE OFF'      # (as mips_sys, which holds it, has it)
   [ $unit = soc ] && echo 'set_instance_assignment -name MUX_RESTRUCTURE OFF -to "mips_sys:sys"'
+  [ -n "${OOC_QSF:-}" ] && printf '%s\n' "$OOC_QSF"                          # (OOC_QSF='set_global_assignment -name X Y': more assignments, newline-separated)
   for pv in ${params:-}; do echo "set_parameter -name ${pv%%=*} ${pv#*=}"; done
   [ -f top.sv ] && echo "set_global_assignment -name SYSTEMVERILOG_FILE top.sv"
   # (FIT: its pins virtual -- an assignment synthesis takes -- and a 16 ns clock for each of its clocks)
