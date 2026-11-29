@@ -90,8 +90,8 @@ module interact_test;
         check_regs("five fields written");
         model[3] = 5'd31; ia_write(19, 32'd31);
         check_regs("field 3 rewritten");
-        // Words 22 and 24-63 are outside the SoC; word 23 belongs to the Analogizer.
-        for (int w = 22; w < 64; w++) if (w != 23) ia_write(6'(w), 32'h1F);
+        // Word 22 and 27-63 are outside the SoC; words 23-26 are in the SoC.
+        for (int w = 22; w < 64; w++) if (w < 23 || w > 26) ia_write(6'(w), 32'h1F);
         check_regs("words 22-63 written");
         // the CPU cannot write it
         csr_write(R_APF_INTERACT_INTERACT2, 32'hFFFF_FFFF);

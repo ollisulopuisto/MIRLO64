@@ -6,11 +6,16 @@ MIRLO 64 is a Nintendo 64 core made specifically to fit in the Analogue Pocket.
 
 It currently supports over 99% of the game library, and it aims to provide cycle accuracy with original hardware.
 
+## Two cores
+
+* **Mirlo64** focuses on compatibility and accuracy.
+* **Mirlo64 Enhanced** focuses on performance.
+
 ## Features
 
 * Controller Pak support.
 * Expansion Pak support.
-* Up to 2 Transfer Paks support. Games can either be connected to the GB cart on the Pocket or loaded from the SD.
+* Up to 2 Transfer Paks support. Games can either be connected to the GB cart slot on the Pocket or loaded from the SD.
 * Save states (Sleep/Wake, Memories) are supported.
 * Game Shark support.
 * Up to 4 players with the Dock.
@@ -37,8 +42,6 @@ It currently supports over 99% of the game library, and it aims to provide cycle
 4. On the Pocket: **openFPGA → Console → Nintendo 64**, then pick a game.
 
 Saves (`.sav`) appear in `Saves/n64/common/` when you quit a game. To update the core, unzip a newer release the same way; it replaces the files in `Cores/tortuga.Mirlo64/`.
-
-**Coming from version 0.1**, whose platform was `mirlo`: move your games from `Assets/mirlo/common/` to `Assets/n64/common/` and your saves from `Saves/mirlo/` to `Saves/n64/`; `Assets/mirlo/`, `Platforms/mirlo.json` and `Platforms/_images/mirlo.bin` can then be deleted.
 
 ## Controls
 
