@@ -32,8 +32,9 @@ static inline uint32_t n64rt_gspad_dir(int x, int y, uint32_t prev)
 /* `k`, `j`: controller 1's key word and stick word (APF_INPUT's), `set0`, `set1`: the settings' two words, `prev`: the result of the last call. The result: the GP_ bits held now. */
 static inline uint32_t n64rt_gspad(uint32_t k, uint32_t j, uint32_t set0, uint32_t set1, uint32_t prev)
 {
+    static const uint32_t dflt_map[5] = { 0 };
     uint16_t b; int8_t sx, sy;
-    n64rt_pad_map(k, j, set0, set1, &b, &sx, &sy);
+    n64rt_pad_map(k, j, set0, set1, dflt_map, &b, &sx, &sy);
     uint32_t r = 0;
     if ((k & KEY_DPAD_UP) || (b & CONT_UP)) r |= GP_UP;
     if ((k & KEY_DPAD_DOWN) || (b & CONT_DOWN)) r |= GP_DOWN;
@@ -42,9 +43,11 @@ static inline uint32_t n64rt_gspad(uint32_t k, uint32_t j, uint32_t set0, uint32
     r |= n64rt_gspad_dir(sx, sy, prev);
     const uint32_t type = KEY_TYPE(k);
     if (type == 3u || (type == 2u && j != 0u && j != 0xFFFFFFFFu)) {          /* (the analog sticks, whatever the "Stick" setting reads) */
+        const int dz = n64rt_pad_deadzone(set0), rng = n64rt_pad_range(set0);
         for (int s = 0; s < 2; s++) {
-            int8_t x, y;
-            n64rt_pad_stick(j >> (16 * s), (set1 >> 5) & 31u, &x, &y);
+            const unsigned sh = 16u * (unsigned)s;
+            const int8_t x = n64rt_pad_axis(j >> sh, 0, dz, rng);
+            const int8_t y = n64rt_pad_axis(j >> (sh + 8u), 1, dz, rng);
             r |= n64rt_gspad_dir(x, y, prev);
         }
     }
