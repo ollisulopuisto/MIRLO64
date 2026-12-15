@@ -1,3 +1,11 @@
+## 2026-12-15 - Batch big-endian geometry ROM header formatting
+
+The geometry build already supplies big-endian bytes. Format four-byte groups
+with `bytes.hex` and emit the lines together instead of unpacking and formatting
+each integer in Python. Two synthetic ROMs at the linker limits (16 and 64 KiB)
+took 12.112 to 8.676 ms median over 40 alternating pairs, with byte-identical C
+headers. No firmware execution or overall build timing claim.
+
 ## 2026-11-02 - Hoisting Closures and Replacing Dict Hashing in Python Spec Models
 
 **Learning:** In high-volume test verification harnesses (like `pad_test.py`), defining helper functions inside hot loops creates tens of thousands of function closure objects and stack frame setup overhead. Additionally, indexing 5-bit integer fields through Python dicts (`.get()`) incurs hash calculation and collision check overhead compared to direct indexing into precomputed flat lists (`CODE_BIT_LUT`, `OUT_LUT`).

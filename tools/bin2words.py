@@ -21,11 +21,18 @@ print("#include <stdint.h>")
 for name, path in zip(args[0::2], args[1::2]):
     data = open(path, "rb").read()
     data += b"\0" * (-len(data) % 4)
-    words = struct.unpack(order + "%dI" % (len(data) // 4), data)
-    print(f"#define {name.upper()}_NWORDS {len(words)}u")
-    print(f"static const uint32_t {name}_words[{max(len(words), 1)}] = {{")
-    for i in range(0, len(words), 8):
-        print("    " + ", ".join(f"0x{w:08x}u" for w in words[i:i + 8]) + ",")
-    if not words:
+    count = len(data) // 4
+    print(f"#define {name.upper()}_NWORDS {count}u")
+    print(f"static const uint32_t {name}_words[{max(count, 1)}] = {{")
+    if order == ">":
+        # The input already has big-endian byte order; format it directly.
+        words = data.hex(" ", 4).split()
+        sys.stdout.write("".join("    0x" + "u, 0x".join(words[i:i + 8]) + "u,\n"
+                                 for i in range(0, count, 8)))
+    else:
+        words = struct.unpack("<%dI" % count, data)
+        for i in range(0, count, 8):
+            print("    " + ", ".join(f"0x{w:08x}u" for w in words[i:i + 8]) + ",")
+    if not count:
         print("    0u,")
     print("};")
