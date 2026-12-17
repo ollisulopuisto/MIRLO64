@@ -15,6 +15,7 @@ recompiling. Bitstreams are not committed to the repository: releases carry
 them (tools/make_release.py).
 """
 import hashlib
+from itertools import chain
 import os
 import shutil
 import sys
@@ -27,13 +28,26 @@ def main():
         sys.exit(__doc__)
     src, dst = sys.argv[1], sys.argv[2]
 
-    raw = open(src, "rb").read()
-    if not raw:
-        sys.exit(f"{src} is empty -- the compile did not produce a bitstream")
-    open(dst, "wb").write(raw.translate(REV))
+    digest = hashlib.md5()
+    total = 0
+    with open(src, "rb") as source:
+        first = source.read(1024 * 1024)
+        if not first:
+            sys.exit(f"{src} is empty -- the compile did not produce a bitstream")
+        # Keep the old read-before-write behavior for an existing alias.
+        if os.path.exists(dst) and os.path.samefile(src, dst):
+            chunks = (first + source.read(),)
+        else:
+            chunks = chain((first,), iter(lambda: source.read(1024 * 1024), b""))
+        with open(dst, "wb") as output:
+            for chunk in chunks:
+                reversed_chunk = chunk.translate(REV)
+                output.write(reversed_chunk)
+                digest.update(reversed_chunk)
+                total += len(reversed_chunk)
 
     print(f"{src} -> {dst}")
-    print(f"  {len(raw)} bytes, md5(reversed)={hashlib.md5(open(dst,'rb').read()).hexdigest()[:8]}")
+    print(f"  {total} bytes, md5(reversed)={digest.hexdigest()[:8]}")
 
     if len(sys.argv) == 5:
         archive_dir, tag = sys.argv[3], sys.argv[4]
