@@ -20,3 +20,10 @@ without reopening the output for a second scan. On a synthetic 16 MiB RBF,
 median peak RSS was 46,814 to 18,154 KiB and wall time 43.15 to 33.22 ms
 across six paired processes. Each output matched byte for byte. In-place
 conversion keeps the prior read-before-write behavior.
+
+## 2026-12-17 - Skip unreported VQM instance stats
+
+Only register stems and combinational hierarchy totals appear in the terminal
+report. Avoid normalizing combinational names or processing unreported instance
+kinds. A synthetic 180,000-instance file took 809 to 327 ms median across eight
+paired CLI runs, with identical stdout. This does not change Quartus runtime.
