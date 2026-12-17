@@ -12,3 +12,11 @@
 
 **Learning:** When evaluating bitwise hardware state mappings in Python (e.g. `pad_test.py`), precomputing full 16-bit tables (65,536 elements) introduces significant module-level initialization overhead (~280ms) that can negate loop savings on sub-second test runs. However, isolating the low-entropy subfield (such as 4-bit D-pad masks with 16 states) reduces the lookup table setup to <0.1ms while completely eliminating repeated boolean comparisons, branch evaluations, and vector construction across 21k+ hot-path evaluations.
 **Action:** When replacing boolean arithmetic or bit manipulation with LUTs in ephemeral test scripts, project the input down to the minimal subfield (e.g. `k_mask & DPAD_MASK`, 16 entries) instead of constructing large keyspace lookup arrays.
+
+## 2026-12-17 - Stream Pocket bitstream packaging
+
+Reverse each 1 MiB block and update the printed checksum while writing,
+without reopening the output for a second scan. On a synthetic 16 MiB RBF,
+median peak RSS was 46,814 to 18,154 KiB and wall time 43.15 to 33.22 ms
+across six paired processes. Each output matched byte for byte. In-place
+conversion keeps the prior read-before-write behavior.
