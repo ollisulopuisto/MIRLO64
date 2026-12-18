@@ -1,17 +1,18 @@
 #!/usr/bin/env python3
-# route-through LUTs: lcell_comb with a single data input whose lut_mask is a buffer, feeding a dffeas .d
+# Route-through candidates: single-input lcell_comb instances feeding a dffeas .d.
 import re,sys,collections
-txt=open(sys.argv[1],errors='ignore').read()
+with open(sys.argv[1],errors='ignore') as source:
+    txt=source.read()
 depth=int(sys.argv[2]) if len(sys.argv)>2 else 4
-cells=re.findall(r'cyclonev_lcell_comb\s+(\S+)\s*\((.*?)\);\s*(defparam.*?)(?=\n\n)',txt,re.S)
-dff_d=set(re.findall(r'dffeas\s+\S+\s*\(.*?\.d\(([^)]*)\)',txt,re.S))
-dff_d={x.strip() for x in dff_d}
+# Keep only the destination net set; visit matched cells one at a time.
+dff_d={match.group(1).strip() for match in re.finditer(r'dffeas\s+\S+\s*\(.*?\.d\(([^)]*)\)',txt,re.S)}
+cells=re.finditer(r'cyclonev_lcell_comb\s+(\S+)\s*\((.*?)\);\s*defparam.*?(?=\n\n)',txt,re.S)
 cnt=collections.Counter(); tot=0; stems=collections.Counter()
-for name,ports,defs in cells:
+for cell in cells:
+    name,ports=cell.groups()
     ins=re.findall(r'\.(data[a-g]|cin|sharein)\(',ports)
     outs=re.findall(r'\.(combout|sumout|cout|shareout)\(([^)]*)\)',ports)
     if len(ins)==1 and outs and outs[0][0]=='combout' and outs[0][1].strip() in dff_d:
-        m=re.search(r'lut_mask = "([0-9A-F]+)"',defs)
         parts=re.sub(r'(_I|~I)$','',name.lstrip('\\')).split('|')
         h='|'.join(x.split(':')[-1] for x in parts[:-1][:depth])
         stem=re.sub(r'\d+','#',re.sub(r'\[\d+\]','[]',parts[-1]))

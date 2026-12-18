@@ -27,3 +27,10 @@ Only register stems and combinational hierarchy totals appear in the terminal
 report. Avoid normalizing combinational names or processing unreported instance
 kinds. A synthetic 180,000-instance file took 809 to 327 ms median across eight
 paired CLI runs, with identical stdout. This does not change Quartus runtime.
+
+## 2026-12-17 - Iterate VQM route-through matches
+
+Consume cell matches one at a time and build the destination-net set without
+an intermediate match list. A synthetic 30 MB netlist used 117,232 to 68,658
+KiB median peak RSS with identical stdout. The source text is still retained;
+this is not a streaming file parser and does not affect Quartus runtime.
