@@ -27,3 +27,10 @@ Only register stems and combinational hierarchy totals appear in the terminal
 report. Avoid normalizing combinational names or processing unreported instance
 kinds. A synthetic 180,000-instance file took 809 to 327 ms median across eight
 paired CLI runs, with identical stdout. This does not change Quartus runtime.
+
+## 2026-12-18 - Stream release ZIP members
+
+Write ordinary input files to ZIP members in 1 MiB blocks instead of holding
+entire inputs in memory. Keep metadata overrides and snapshot reads for aliases
+of the destination. A synthetic 32 MiB bitstream plus runtime used 77,950 to
+32,504 KiB median peak RSS, with byte-identical ZIPs across six process pairs.

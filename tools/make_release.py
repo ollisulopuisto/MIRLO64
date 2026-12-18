@@ -22,6 +22,8 @@ says of itself instead of the repository's (a nightly build's name and day).
 """
 import json
 import os
+import shutil
+import stat
 import sys
 import zipfile
 
@@ -31,11 +33,24 @@ CORE = "Cores/tortuga.Mirlo64"
 DATE = (2026, 1, 1, 0, 0, 0)
 
 
-def add(z, name, data):
+def file_info(name):
     info = zipfile.ZipInfo(name, DATE)
     info.compress_type = zipfile.ZIP_DEFLATED
     info.external_attr = 0o644 << 16
-    z.writestr(info, data)
+    return info
+
+
+def add_file(z, name, source):
+    info = file_info(name)
+    source_stat = os.fstat(source.fileno())
+    # Keep the prior read-before-write behavior for aliases of the output ZIP
+    # and the prior handling of non-regular inputs (where size is unknown).
+    if not stat.S_ISREG(source_stat.st_mode) or os.path.samestat(source_stat, os.fstat(z.fp.fileno())):
+        z.writestr(info, source.read())
+        return
+    info.file_size = source_stat.st_size
+    with z.open(info, 'w') as member:
+        shutil.copyfileobj(source, member, 1024 * 1024)
 
 
 def add_dir(z, name):
@@ -70,14 +85,14 @@ def main():
             add_dir(z, d)
         for rel, p in files:
             with open(p, "rb") as f:
-                data = f.read()
-            if rel == CORE + "/core.json" and version:
-                core = json.loads(data)
-                core["core"]["metadata"]["version"] = version
-                if date:
-                    core["core"]["metadata"]["date_release"] = date
-                data = (json.dumps(core, indent=2) + "\n").encode()
-            add(z, rel, data)
+                if rel == CORE + "/core.json" and version:
+                    core = json.loads(f.read())
+                    core["core"]["metadata"]["version"] = version
+                    if date:
+                        core["core"]["metadata"]["date_release"] = date
+                    z.writestr(file_info(rel), (json.dumps(core, indent=2) + "\n").encode())
+                else:
+                    add_file(z, rel, f)
     print(f"{out}: {len(files)} files")
     for rel, _ in files:
         print("  " + rel)
