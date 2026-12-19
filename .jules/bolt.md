@@ -34,3 +34,10 @@ Consume cell matches one at a time and build the destination-net set without
 an intermediate match list. A synthetic 30 MB netlist used 117,232 to 68,658
 KiB median peak RSS with identical stdout. The source text is still retained;
 this is not a streaming file parser and does not affect Quartus runtime.
+
+## 2026-12-18 - Filter VQM combinational names before normalization
+
+Use a compiled line pattern and check the hierarchy substring before applying
+stem substitutions. A synthetic 25 MB report took 474 to 158 ms with a narrow
+filter and 722 to 279 ms without one, with byte-identical stdout. This is
+standalone report time, not fitter runtime.
