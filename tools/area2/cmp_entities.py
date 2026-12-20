@@ -1,15 +1,24 @@
 #!/usr/bin/env python3
 # cmp_entities.py old.fit.rpt new.fit.rpt: ALMs / regs / M10K / DSP by entity (fitter), old vs new
 import sys,re
+from itertools import islice
+
+
 def load(f):
-    L=open(f,errors='ignore').read().split('\n'); out={}
-    st=[i for i,l in enumerate(L) if l.startswith('; Fitter Resource Utilization by Entity')][0]
-    for l in L[st+4:]:
-        if not l.startswith(';'): break
-        c=[x.strip() for x in l.split(';')[1:-1]]
-        def tv(s):
-            m=re.match(r'(-?[\d.]+) \((-?[\d.]+)\)',s); return (float(m.group(1)),float(m.group(2))) if m else (float(s),0.0)
-        out[c[0]]=(tv(c[1]),tv(c[7]),int(c[10]),int(c[11]),int(c[9]) if c[9].isdigit() else 0)
+    out={}
+    with open(f,errors='ignore') as report:
+        lines=iter(report)
+        for line in lines:
+            if line.startswith('; Fitter Resource Utilization by Entity'):
+                break
+        else:
+            raise ValueError('No fitter resource utilization by entity table')
+        for line in islice(lines,3,None):
+            if not line.startswith(';'): break
+            c=[x.strip() for x in line.rstrip('\n').split(';')[1:-1]]
+            def tv(s):
+                m=re.match(r'(-?[\d.]+) \((-?[\d.]+)\)',s); return (float(m.group(1)),float(m.group(2))) if m else (float(s),0.0)
+            out[c[0]]=(tv(c[1]),tv(c[7]),int(c[10]),int(c[11]),int(c[9]) if c[9].isdigit() else 0)
     return out
 a=load(sys.argv[1]); b=load(sys.argv[2])
 rows=[('apf_top (whole design)','|apf_top'),('  core_top (all but pads)','|core_top:ic|'),

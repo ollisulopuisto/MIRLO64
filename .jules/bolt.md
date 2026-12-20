@@ -55,3 +55,10 @@ Keep drivers only for nets used as register D inputs. Reuse the compiled
 patterns and share names for repeated inputs. Two synthetic netlists with
 opposite logic/register ratios produced identical reports: median peak RSS
 fell about 40% and 12%, and elapsed time about 14% and 12%, respectively.
+
+## 2026-12-20 - Stop the fitter comparison at the first entity table
+
+Scan each input through its first entity table instead of reading and splitting
+both reports in full. For two synthetic 31.4 MB reports the comparison took
+196.5 to 32.9 ms median and used 122,382 to 12,320 KiB peak RSS. Eight paired
+runs produced identical stdout. The fitter itself is unchanged.
