@@ -41,3 +41,10 @@ Use a compiled line pattern and check the hierarchy substring before applying
 stem substitutions. A synthetic 25 MB report took 474 to 158 ms with a narrow
 filter and 722 to 279 ms without one, with byte-identical stdout. This is
 standalone report time, not fitter runtime.
+
+## 2026-12-19 - Index VQM pipeline drivers only for register inputs
+
+Keep drivers only for nets used as register D inputs. Reuse the compiled
+patterns and share names for repeated inputs. Two synthetic netlists with
+opposite logic/register ratios produced identical reports: median peak RSS
+fell about 40% and 12%, and elapsed time about 14% and 12%, respectively.
