@@ -5,6 +5,13 @@ parsing. On a synthetic 33.7 MB fit report, median peak RSS was 94,058 to
 12,620 KiB and time was 110.0 to 82.1 ms with identical output. Quartus
 compilation is unchanged.
 
+## 2026-12-20 - Stop synthesis report scans at the first resource table
+
+The synthesis map comparison can stop after the first resource table in each
+input. With two synthetic 27.4 MB reports, comparison time fell from 195.7 to
+33.3 ms and peak RSS from 108,528 to 12,732 KiB, with byte-identical output.
+The gain depends on table position and does not speed up the synthesizer.
+
 ## 2026-11-02 - Hoisting Closures and Replacing Dict Hashing in Python Spec Models
 
 **Learning:** In high-volume test verification harnesses (like `pad_test.py`), defining helper functions inside hot loops creates tens of thousands of function closure objects and stack frame setup overhead. Additionally, indexing 5-bit integer fields through Python dicts (`.get()`) incurs hash calculation and collision check overhead compared to direct indexing into precomputed flat lists (`CODE_BIT_LUT`, `OUT_LUT`).
