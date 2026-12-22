@@ -69,3 +69,10 @@ Scan each input through its first entity table instead of reading and splitting
 both reports in full. For two synthetic 31.4 MB reports the comparison took
 196.5 to 32.9 ms median and used 122,382 to 12,320 KiB peak RSS. Eight paired
 runs produced identical stdout. The fitter itself is unchanged.
+
+## 2026-12-22 - Compare matching geometry frames in one byte check
+
+Skip the Python pixel loop for identical framebuffers. A synthetic 268x240
+frame comparison and 2,048 command words took 16.7 to 11.4 ms median with
+process startup across 20 paired runs. Mismatch counts and exit codes are
+unchanged; this does not speed up the simulator itself.
