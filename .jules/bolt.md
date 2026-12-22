@@ -1,3 +1,10 @@
+## 2026-12-22 - Reuse symbol ranges in geometry profile reports
+
+Neighboring PCs in a simulator histogram commonly share one symbol. Reuse
+its interval until a PC leaves it, then use the original binary search. On
+synthetic 4,608 and 98,304-PC profiles, command medians went from 16.6 to
+14.6 and 78.5 to 51.0 ms; output was identical. Simulator runtime is unchanged.
+
 ## 2026-12-20 - Read only the latest fitter entity table into memory
 
 Scan the report line by line and keep only the latest entity table before
