@@ -2,14 +2,24 @@
 # Compact "Fitter Resource Utilization by Entity": name, ALMs total(self), regs total(self), M10K, DSP, mem bits
 import sys,re
 f=sys.argv[1]; thr=float(sys.argv[2]) if len(sys.argv)>2 else 15
-lines=open(f,errors='ignore').read().split('\n')
-st=None
-for i,l in enumerate(lines):
-    if 'Fitter Resource Utilization by Entity' in l and l.startswith(';'): st=i
+# Quartus reports can contain several copies of the heading. Keep only
+# the last table and defer parsing until it is known to be the last copy.
+table=None; skip=0; collecting=False
+with open(f,errors='ignore') as report:
+    for line in report:
+        if line.startswith(';') and 'Fitter Resource Utilization by Entity' in line:
+            table=[]; skip=3; collecting=True
+        elif skip:
+            skip-=1
+        elif collecting:
+            if line.startswith(';'):
+                table.append(line.rstrip('\n'))
+            else:
+                collecting=False
+if table is None:
+    raise ValueError('No fitter resource utilization by entity table')
 rows=[]
-stack=[]
-for l in lines[st+4:]:
-    if not l.startswith(';'): break
+for l in table:
     c=[x.strip() for x in l.split(';')[1:-1]]
     name=c[0]
     def tv(s):
