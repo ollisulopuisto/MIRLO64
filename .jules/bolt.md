@@ -1,3 +1,11 @@
+## 2026-12-15 - Batch big-endian geometry ROM header formatting
+
+The geometry build already supplies big-endian bytes. Format four-byte groups
+with `bytes.hex` and emit the lines together instead of unpacking and formatting
+each integer in Python. Two synthetic ROMs at the linker limits (16 and 64 KiB)
+took 12.112 to 8.676 ms median over 40 alternating pairs, with byte-identical C
+headers. No firmware execution or overall build timing claim.
+
 ## 2026-12-22 - Reuse symbol ranges in geometry profile reports
 
 Neighboring PCs in a simulator histogram commonly share one symbol. Reuse
