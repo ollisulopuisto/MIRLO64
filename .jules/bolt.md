@@ -1,3 +1,17 @@
+## 2026-12-20 - Read only the latest fitter entity table into memory
+
+Scan the report line by line and keep only the latest entity table before
+parsing. On a synthetic 33.7 MB fit report, median peak RSS was 94,058 to
+12,620 KiB and time was 110.0 to 82.1 ms with identical output. Quartus
+compilation is unchanged.
+
+## 2026-12-20 - Stop synthesis report scans at the first resource table
+
+The synthesis map comparison can stop after the first resource table in each
+input. With two synthetic 27.4 MB reports, comparison time fell from 195.7 to
+33.3 ms and peak RSS from 108,528 to 12,732 KiB, with byte-identical output.
+The gain depends on table position and does not speed up the synthesizer.
+
 ## 2026-11-02 - Hoisting Closures and Replacing Dict Hashing in Python Spec Models
 
 **Learning:** In high-volume test verification harnesses (like `pad_test.py`), defining helper functions inside hot loops creates tens of thousands of function closure objects and stack frame setup overhead. Additionally, indexing 5-bit integer fields through Python dicts (`.get()`) incurs hash calculation and collision check overhead compared to direct indexing into precomputed flat lists (`CODE_BIT_LUT`, `OUT_LUT`).
@@ -34,3 +48,38 @@ Write ordinary input files to ZIP members in 1 MiB blocks instead of holding
 entire inputs in memory. Keep metadata overrides and snapshot reads for aliases
 of the destination. A synthetic 32 MiB bitstream plus runtime used 77,950 to
 32,504 KiB median peak RSS, with byte-identical ZIPs across six process pairs.
+
+## 2026-12-17 - Iterate VQM route-through matches
+
+Consume cell matches one at a time and build the destination-net set without
+an intermediate match list. A synthetic 30 MB netlist used 117,232 to 68,658
+KiB median peak RSS with identical stdout. The source text is still retained;
+this is not a streaming file parser and does not affect Quartus runtime.
+
+## 2026-12-18 - Filter VQM combinational names before normalization
+
+Use a compiled line pattern and check the hierarchy substring before applying
+stem substitutions. A synthetic 25 MB report took 474 to 158 ms with a narrow
+filter and 722 to 279 ms without one, with byte-identical stdout. This is
+standalone report time, not fitter runtime.
+
+## 2026-12-19 - Index VQM pipeline drivers only for register inputs
+
+Keep drivers only for nets used as register D inputs. Reuse the compiled
+patterns and share names for repeated inputs. Two synthetic netlists with
+opposite logic/register ratios produced identical reports: median peak RSS
+fell about 40% and 12%, and elapsed time about 14% and 12%, respectively.
+
+## 2026-12-20 - Stop the fitter comparison at the first entity table
+
+Scan each input through its first entity table instead of reading and splitting
+both reports in full. For two synthetic 31.4 MB reports the comparison took
+196.5 to 32.9 ms median and used 122,382 to 12,320 KiB peak RSS. Eight paired
+runs produced identical stdout. The fitter itself is unchanged.
+
+## 2026-12-22 - Compare matching geometry frames in one byte check
+
+Skip the Python pixel loop for identical framebuffers. A synthetic 268x240
+frame comparison and 2,048 command words took 16.7 to 11.4 ms median with
+process startup across 20 paired runs. Mismatch counts and exit codes are
+unchanged; this does not speed up the simulator itself.
