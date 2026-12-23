@@ -98,3 +98,12 @@ Skip the Python pixel loop for identical framebuffers. A synthetic 268x240
 frame comparison and 2,048 command words took 16.7 to 11.4 ms median with
 process startup across 20 paired runs. Mismatch counts and exit codes are
 unchanged; this does not speed up the simulator itself.
+
+## 2026-12-23 - Reuse decoded RSP trace counter buckets
+
+A simulator instruction log often repeats the same words in tight loops.
+Reuse their existing counter buckets with a per-file cache capped at 4,096
+words. Parsing and aggregation still run for every executed instruction.
+On a 262,144-line synthetic trace, one report fell from 234 to 96 ms median
+with identical stdout. A deliberately all-unique trace was about 5% slower.
+This speeds up the report command, not RSP execution or release builds.
