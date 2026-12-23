@@ -128,6 +128,11 @@ jobs:
           cd projects
           set -o pipefail
           "$QUARTUS_BIN/quartus_sh" --flow compile mirlo 2>&1 | tee ../compile.log | tail -n 40
+      - name: What did not fit
+        if: failure()
+        run: |
+          grep -E "^ *Error|LABs?|Logic utilization" compile.log | head -30 || true
+          grep -hE "Logic utilization|Total LABs|ALMs needed|Difficulty" projects/output_files/*.fit.rpt | head -20 || true
       - name: Timing closure check
         id: closure
         run: |

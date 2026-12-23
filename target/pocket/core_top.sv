@@ -1043,8 +1043,8 @@ module core_top (
       .apf_interact_address(interact_addr),
       .apf_interact_data(interact_data),
       .apf_interact_q(soc_interact_q),
-      // Word 22 is the Pocket-only Screen Size; word 23 is Analogizer video.
-      .apf_interact_wr(interact_wr && (interact_addr < 6'd22 || interact_addr == 6'd23)),
+      // Word 22 is the Pocket-only Screen Size; the rest is the SoC's (tools/test_interact_routing.py).
+      .apf_interact_wr(interact_wr && (interact_addr != 6'd22)),
       .video_x(video_x), .video_y(video_y), .video_w(video_w), .video_h(video_h), .video_woven(video_woven), .video_ann(video_ann),
 
       .apf_rtc_date_bcd(rtc_date_bcd_s),
