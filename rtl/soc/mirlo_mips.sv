@@ -1,24 +1,25 @@
-// Mirlo's SoC on MIPS (docs/mips.md): what core_top.sv
-// instantiates under MIRLO_MIPS, as the SoC of the core. Its fabric is Mirlo-N64's (MIRLO64: rtl/soc/sdr_*, n64_bus,
-// n64_ports, n64_video); its three cores are MIPS:
+// Mirlo's SoC on MIPS (docs/mips.md): what core_top.sv instantiates as the
+// SoC of the core. Its fabric is Mirlo-N64's (MIRLO64: rtl/soc/sdr_*,
+// n64_ports, n64_video); the SDRAM's masters:
 //
 //   the game CPU (mips_sys: mips_core, big-endian) -----\
-//   MRDP -----------------------------------------------+-- sdr_arb -- sdr_ctrl -- sdr_phy -- SDRAM
+//   the RDP (rtl/rdp): its pixels, its commands --------+-- sdr_arb -- sdr_ctrl -- sdr_phy -- SDRAM
+//   the RSP's DMA (rtl/rsp) ----------------------------|
 //   the scan-out ---------------------------------------|
-//   n64_bus (the geom core + the audio core) -----------|
 //   the Pocket's bridge --------------------------------/
 //
-//   the bridge's port (a ROM's first 32 MiB) -- psram -- psram_phy -- the two PSRAMs
+//   the bridge's port (ROM and saves) -- psram -- psram_phy -- the two PSRAMs
 //
-// The map is MIRLO's (lang/c keeps its addresses):
-//   0x2000_0000  the geom core's ROM (its own), 0x2000_8000 its RAM (the TCM;
-//                the game CPU reads and writes it through the TCM's port B)
+// The map (the game CPU's device port below has the details):
+//   0x0430_0000.. the RCP's MI, PI, VI, AI and SI registers, the cartridge's
+//                domain 2 and ROM, PIF RAM: the N64's addresses
+//   0x2000_0000  the RSP's and the DPC's registers
+//   0x3000_0000  the runtime's window on the ROM
 //   0x4000_0000  SDRAM, 64 MiB
-//   0x6000_0000  the audio core (IMEM, DMEM, CTRL: the game CPU loads it; its
-//                own view puts them at 0x8000_0000)
 //   0x8000_0000  KSEG0/KSEG1: an N64 game's RDRAM (8 MiB of SDRAM, mips_core's N64WIN)
 //   0xF000_0000  the registers (mirlo_regs, tools/mirlo_regs.py)
-//   0xBFC0_0000  the game CPU's boot ROM (lang/c/boot: waits for the Pocket
+//   0xFFFF_8000  the monitor level's memory (mon_ram)
+//   0xBFC0_0000  the game CPU's boot ROM (lang/mips/boot: waits for the Pocket
 //                to load the game into SDRAM, then jumps to 0x4000_0000)
 // The SDRAM initialises itself; boot_ready tells the Pocket it may load.
 `default_nettype none
@@ -27,7 +28,8 @@
 
 module mirlo_mips #(
     parameter BOOTROM = `MIPS_INIT_BOOTROM,
-    parameter int SDR_T_INIT = 12600
+    parameter int SDR_T_INIT = 12600,
+    parameter bit AI_LP = 1'b0                // the AI's output low-pass (rcp_ai.sv)
 ) (
     input  wire          altera_reserved_tck,
     input  wire          altera_reserved_tdi,
@@ -47,6 +49,12 @@ module mirlo_mips #(
     output wire          apf_bridge_file_size_wr,
     input  wire          apf_bridge_host_loaded,
     input  wire          apf_bridge_host_reset_n,
+    // the Pocket's save states (core_top.sv: a request is a turn of a toggle; mirlo_regs.sv, APF_BRIDGE.SAVESTATE)
+    input  wire          apf_ss_save_t,
+    input  wire          apf_ss_load_t,
+    output wire          apf_ss_done_t,
+    output wire          apf_ss_err,
+    output wire          apf_ss_sup,
     output wire   [31:0] apf_bridge_length,
     output wire   [31:0] apf_bridge_new_file_size_data,
     output wire   [31:0] apf_bridge_ram_data_address,
@@ -56,18 +64,11 @@ module mirlo_mips #(
     output wire          apf_bridge_request_write,
     output wire   [15:0] apf_bridge_slot_id,
     input  wire   [63:0] apf_id_chip_id,
-    input  wire   [31:0] apf_input_cont1_joy,
-    input  wire   [31:0] apf_input_cont1_key,
-    input  wire   [31:0] apf_input_cont1_trig,
-    input  wire   [31:0] apf_input_cont2_joy,
-    input  wire   [31:0] apf_input_cont2_key,
-    input  wire   [31:0] apf_input_cont2_trig,
-    input  wire   [31:0] apf_input_cont3_joy,
-    input  wire   [31:0] apf_input_cont3_key,
-    input  wire   [31:0] apf_input_cont3_trig,
-    input  wire   [31:0] apf_input_cont4_joy,
-    input  wire   [31:0] apf_input_cont4_key,
-    input  wire   [31:0] apf_input_cont4_trig,
+    // the pads, a word at a time into mirlo_regs.sv's RAM, by the clock of the writes (io_pad_controller.v)
+    input  wire          apf_pad_clk,
+    input  wire          apf_pad_we,
+    input  wire    [3:0] apf_pad_wa,
+    input  wire   [31:0] apf_pad_wd,
     input  wire    [5:0] apf_interact_address,
     input  wire   [31:0] apf_interact_data,
     output logic  [31:0] apf_interact_q,
@@ -105,14 +106,24 @@ module mirlo_mips #(
     output wire    [7:0] gb_d_o,
     input  wire    [7:0] gb_d_i,
     output wire          gb_phi, gb_wr_n, gb_rd_n, gb_cs_n,
+    // the SNAC port's four Joybus wires (rtl/analogizer/an_snac_pif.sv): pin 30, pin 31, bank 0's bits 4 and 7, each pulled low or let go
+    output wire          sn_en,                         // the Joybus has the pins
+    output wire          sn_p30_dir, sn_p30_oe, sn_p31_dir, sn_p31_oe, sn_b0_dir, sn_b0_oe,
+    output wire   [3:0]  sn_b0_o,
+    input  wire   [3:0]  sn_dq,
     input  wire          use_jtag,
     output logic   [7:0] vga_b,
     output logic         vga_de,
     output logic         vga_skip,      // (the pixel is not this clock's: the Pocket's video_skip)
+    output logic         vga_woven,     // the frame being sent is a woven 480-line one (31 kHz, a pixel a clock)
+    output wire    [2:0] an_mode,       // the Analogizer's settings (docs/analogizer.md): the video
+    output wire          an_own,        // the adapter owns the cartridge port
     output logic   [7:0] vga_g,
     output logic         vga_hsync,
     output logic   [7:0] vga_r,
     output logic         vga_vsync,
+    output wire [9:0]     video_x, video_y, video_w, video_h,
+    output wire           video_woven, video_ann,
     input  wire          wishbone_ack,
     output wire   [29:0] wishbone_adr,
     output wire    [1:0] wishbone_bte,
@@ -126,6 +137,7 @@ module mirlo_mips #(
     input  wire    [1:0] wishbone_master_bte,
     input  wire    [2:0] wishbone_master_cti,
     input  wire          wishbone_master_cyc,
+    input  wire          wishbone_master_pending,
     output wire   [31:0] wishbone_master_dat_r,
     input  wire   [31:0] wishbone_master_dat_w,
     output wire          wishbone_master_err,
@@ -163,7 +175,17 @@ logic [3:0]  rq_be;
 logic [2:0]  rq_tag, rd_tag;
 logic        la_valid;
 logic [23:0] la_addr;
-sdr_arb #(.N(NP)) arb (.clk, .rst, .p_valid, .p_we, .p_addr, .p_wdata, .p_be, .p_urgent, .p_ready, .p_rvalid, .p_rdata, .la_valid, .la_addr,
+// The other masters' writes, for the game CPU's D-cache (mips_core's SNOOP: it drops the line of each): sn_t turns over
+// when the arbiter grants the RDP, the RSP's DMA or the bridge (the PI's engine, the SI's DMA) a write, whose word is
+// then in its register stage (rq_addr). Both are taken across to the CPU's clock as cpu_port's read words are, a value
+// lasting one cycle of clk. While lines to drop wait in the CPU, sn_hold holds those ports' writes.
+localparam logic [NP-1:0] SN_PORTS = 6'b01_1100;
+logic        sn_t, sn_hold, sn_hold_s;
+always_ff @(posedge clk) begin
+    sn_hold_s <= !rst && sn_hold;
+    if (rst) sn_t <= 1'b0; else if (|(p_ready & p_we & SN_PORTS)) sn_t <= !sn_t;
+end
+sdr_arb #(.N(NP), .APF_PREEMPT(1)) arb (.clk, .rst, .p_valid(p_valid & ~(p_we & SN_PORTS & {NP{sn_hold_s}})), .p_we, .p_addr, .p_wdata, .p_be, .p_urgent, .apf_force(wishbone_master_cyc || wishbone_master_pending), .p_ready, .p_rvalid, .p_rdata, .la_valid, .la_addr,
     .req_valid(rq_valid), .req_we(rq_we), .req_addr(rq_addr), .req_wdata(rq_wdata), .req_be(rq_be), .req_tag(rq_tag),
     .req_ready(rq_ready), .rd_valid, .rd_data, .rd_tag);
 logic [1:0]  dfi_ras_n, dfi_cas_n, dfi_we_n;
@@ -204,6 +226,8 @@ logic        cpu_irq, mon_irq, mon_own, mon_rcp, mon_sp, mon_field, mon_dp;
 localparam bit CPU_FAST = 1'b1;
 logic        rst_cpu, irq_s, irq_mon_s, c_irq, c_irq_mon;
 logic        c_x_req, c_x_ack, st_valid, st_dev, st_full, st_done;
+logic        mi_rep_on, mi_rep_done;                   // MI's repeat mode (rcp_mi.sv) and its end, for cpu_port
+logic  [6:0] mi_rep_cnt;
 logic [31:0] c_x_addr, c_x_rdata, st_addr, st_data;
 logic [3:0]  st_strb;
 always_ff @(posedge clk_cpu) rst_cpu <= reset;
@@ -212,14 +236,14 @@ mips_sys #(.BOOTROM(BOOTROM), .FAST(1'b1), .XWB(1'b1)) sys (.clk(clk_cpu), .rst(
     .s_req, .s_we, .s_addr, .s_wdata, .s_strb, .s_line, .s_wrun, .s_ack(1'b0), .s_rvalid, .s_rdata, .s_busy(1'b0),
     .x_req(c_x_req), .x_we(), .x_addr(c_x_addr), .x_wdata(), .x_strb(), .x_ack(c_x_ack), .x_rdata(c_x_rdata),
     .st_valid, .st_dev, .st_addr, .st_data, .st_strb, .st_full, .st_done,
-    .irq(c_irq), .irq_mon(c_irq_mon), .dbg_pc(dbg_cpu_pc), .dbg_cause, .dbg_epc);
+    .irq(c_irq), .irq_mon(c_irq_mon), .sn_t, .sn_line(rq_addr[23:2]), .sn_hold, .dbg_pc(dbg_cpu_pc), .dbg_cause, .dbg_epc);
 cpu_port #(.PORT(1)) pc (.clk_c(clk_cpu), .rst_c(rst_cpu),
     .st_valid, .st_dev, .st_addr, .st_data, .st_strb, .st_full, .st_done,
     .s_req, .s_line, .s_addr, .s_rvalid, .s_rdata,
     .c_x_req, .c_x_addr, .c_x_ack, .c_x_rdata, .c_irq, .c_irq_mon,
     .clk, .rst,
     .p_valid(p_valid[1]), .p_we(p_we[1]), .p_addr(p_addr[1]), .p_wdata(p_wdata[1]), .p_be(p_be[1]),
-    .p_ready(p_ready[1]), .p_rdata, .rd_next, .rd_next_tag,
+    .p_ready(p_ready[1]), .p_rdata, .rd_next, .rd_next_tag, .rep_on(mi_rep_on), .rep_cnt(mi_rep_cnt), .rep_done(mi_rep_done),
     .x_req, .x_we, .x_addr, .x_wdata, .x_strb, .x_ack, .x_rdata, .irq(irq_s), .irq_mon(irq_mon_s));
 assign s_busy = 1'b0;
 // (the CPU's reads go first, with the RSP's DMA: it waits for each line it misses)
@@ -234,10 +258,16 @@ wire x_regs  = x_addr[31:16] == 16'hF000;
 // +1C SP_SEMAPHORE, +20 SP_PC; 0x2000_0040 DPC_START, +44 DPC_END,
 // +48 DPC_CURRENT, +4C DPC_STATUS (read).
 wire x_rsp   = x_addr[31:8] == 24'h2000_00;
+// and at the N64's own addresses, for the game's word accesses that mips_core's SPW passes (KSEG0 or KSEG1 as the core's address
+// leaves them): SP_MEM_ADDR .. SP_SEMAPHORE (0x0404_0000 + 0x00..0x1C), SP_PC (0x0408_0000), DPC_START .. DPC_STATUS
+// (0x0410_0000 + 0x0..0xC) -- the same registers, whose host offsets (rx_addr) are 0x00..0x1C, 0x20 and 0x40..0x4C
+wire x_spr   = !x_addr[30] && x_addr[28:5] == 24'h20_2000;
+wire x_sppc  = !x_addr[30] && x_addr[28:2] == 27'h102_0000;
+wire x_dpcr  = !x_addr[30] && x_addr[28:4] == 25'h41_0000;
 wire x_audio = 1'b0;
 wire x_tcm   = 1'b0;
 wire x_grom  = 1'b0;
-typedef enum logic [4:0] { X_IDLE, X_REGS, X_REGD, X_AUDIO, X_TCM, X_TCMD, X_ACK, X_RSP, X_MON, X_MOND, X_MIW1, X_MIW2, X_VIR, X_VIW, X_PIF, X_PIFR, X_CART } xst_t;
+typedef enum logic [4:0] { X_IDLE, X_REGS, X_REGD, X_AUDIO, X_TCM, X_TCMD, X_ACK, X_RSP, X_MON, X_MOND, X_MIW1, X_MIW2, X_VIR, X_VIW, X_PIF, X_PIFR, X_CART, X_PIR } xst_t;
 // the monitor level's memory (MIRLO_MON: mon_ram.sv): 2 KiB at 0xFFFF_8000
 wire x_mon = x_addr[31:11] == 21'h1FFFF0;
 logic [31:0] mon_rd;
@@ -255,28 +285,34 @@ wire x_ai = !x_addr[30] && x_addr[28:20] == 9'h045;
 // compare of mips_core's SIW), a block RAM: a read waits a cycle, and both wait while the SI's DMA owns it
 wire x_si  = !x_addr[30] && x_addr[28:20] == 9'h048;
 wire x_pif = !x_addr[30] && x_addr[28:20] == 9'h1FC && x_addr[10:6] == 5'h1F;
-// MIRLO_PI2: the cartridge's bus as the game CPU's lw / sw reach it (mips_core's PI2W): domain 2, 0x0800_0000..0x0FFF_FFFF (the
-// save: SRAM or FlashRAM; the core leaves its command register, 0x0801_xxxx, to the runtime), and lw of the ROM,
-// 0x1000_0000..0x13FF_FFFF -- KSEG0 or KSEG1, as the MI's. The PI's engine does the access (rcp_mi.sv: between copies): a ROM
-// offset o below 32 MiB at the PSRAM's word ((1 MiB + o) / 4) mod 8 M (io_ps: the word the bridge wrote it to), from 32 MiB at
-// the SDRAM's 1 MiB + o - 32 MiB; domain 2's at the save's memory (0x0332_0000 + the offset's 17 bits) -- or, with
-// MONITOR.PI2's FlashRAM bit, a read is the status word the runtime keeps at 0x0334_0100 and a write goes nowhere (a command is
-// the runtime's: it traps)
+// ROM offsets 0..30 MiB are in PSRAM; the remaining 34 MiB are in SDRAM.
+// The raw 0x34000000 PSRAM window contains saves and Controller Paks.
 wire x_d2  = !x_addr[30] && x_addr[28:27] == 2'b01;
 wire x_rom = !x_addr[30] && x_addr[28:26] == 3'b100;
 // The runtime's window on the ROM, 0x3000_0000..0x33FF_FFFF (physical, uncached: its byte o is the ROM's, the Pocket's file's at
 // 1 MiB + o): as the cartridge's reads; a word written to the PSRAM's part is written (a check of the chips)
 wire x_psw = x_addr[31:26] == 6'b001100;
-wire io_ps = !x_addr[25];
+wire x_psh = x_addr[31:21] == 11'h1a0;  // runtime-only raw access to save storage in PSRAM
+wire io_ps = x_psh || x_d2 || x_addr[25:20] < 6'd30;
 logic        d2_flash, io_ack;
+// The PI's write latch. A CPU write to the cartridge's bus is asynchronous: the PI latches the word and lets the CPU go on (the ROM
+// ignores the write), and while it lasts a further write is ignored and a read, of any address, returns the word being written.
+// It lasts a latency, two pulses and two releases of the bus's domain 1 (the ROM header's usual 64, 18 and 3 of the RCP's clock: 112
+// clocks, 1.8 us here).
+wire         x_rom_pi = x_rom && !x_psw && !x_psh;
+(* ramstyle = "M10K, no_rw_check" *) logic [31:0] pi_mem [0:1];      // (the word is in a block RAM, which the logic has no room for)
+logic [31:0] pi_q;
+logic [6:0]  pi_busy;
 logic [31:0] pa_dat_r /*verilator public_flat_rd*/;      // (the bridge's port's read data: below)
-wire  [23:0] io_adr = (x_rom || x_psw) ? {x_addr[25:20] + (x_addr[25] ? 6'd33 : 6'd1), x_addr[19:2]} : d2_flash ? 24'hCD_0040 : {9'h199, x_addr[16:2]};
+wire  [23:0] io_adr = x_psh ? {5'd0, x_addr[20:2]} : (x_rom || x_psw) ? {x_addr[25:20] + (x_addr[25:20] < 6'd30 ? 6'd2 : 6'd35), x_addr[19:2]} : d2_flash ? 24'h05_8040 : {9'h00a, x_addr[16:2]};
 logic [31:0] mi_w_rd;
 logic        mi_line, mon_mi;
 logic        vi_line, vi_latch, vi_irq, vi_chg, vi_clr, vi_blk, vi_gm, mon_vi;
 logic        vi_aa, vi_dv, vi_dd;
 wire  [4:0]  vid_crop_v;           // the core's video options (interact.json): crop lines at the top and bottom,
 wire  [1:0]  vid_crop_r;           // and pixels at the right (n64_video.sv)
+wire  [1:0]  vid_crop_l;           // and at the left
+wire         vid_deblur, vid_out32;     // the core's "Picture" option (interact.json): Deblur, 32-bit (docs/video_options.md)
 logic [25:0] vi_base;
 logic        vi_il;
 logic [31:0] vi_rd, ai_rd;
@@ -315,6 +351,34 @@ logic [4:0]  rx_addr;                                // x_addr[6:2]
 logic        rx_we;
 logic        rsp_h_ready;
 wire         rsp_x_go = xs == X_RSP && (!rx_we || rsp_h_ready);
+// An audio task's microcode reads the sample data the PI's engine copies from the cartridge, and the game starts it believing the
+// copies done: on the console a PI copy of a few hundred bytes takes tens of microseconds, here it can take a millisecond behind the
+// RDP and the scan-out, and the microcode decoded what had not arrived yet (a burst of noise). The write of SP_STATUS that clears halt
+// is held, for such a task, while the engine copies or has copied within the last 0.5 ms ( the game's PI queue starts its
+// next copy within that of the one before ending, the gaps in a chain of copies being a few hundred microseconds) -- or 4 ms. The write is taken (the CPU goes on); a read of SP_STATUS meanwhile
+// finds the RSP halted; a write that sets halt drops the held one.
+// (counted in ticks of the uptime's bit 12, 65 us: SP_QUIET 8 ticks, 0.5 ms; SP_HOLD_MAX 64 ticks, 4 ms)
+logic        pi_eng_busy, rsp_task_aud, up_b12;
+logic        sp_hold, up_d;
+logic [24:0] sp_hold_wd;
+logic [6:0]  sp_hold_t;
+logic [3:0]  pi_idle_t;                                              // ticks since the engine last copied (saturates at 8)
+wire         sp_tick   = up_b12 != up_d;
+wire         pi_recent = pi_idle_t != 4'd8;
+wire         sp_st_w   = rsp_x_go && rx_we && !rx_addr[4] && rx_addr[3:0] == 4'd4;
+wire         sp_defer  = sp_st_w && rx_wdata[0] && !rx_wdata[1] && rsp_task_aud && (pi_recent || sp_hold);
+wire         sp_release = sp_hold && !rsp_x_go && xs != X_RSP && rsp_h_ready && (!pi_recent || sp_hold_t[6]);
+always_ff @(posedge clk) begin
+    up_d <= up_b12;
+    if (rst) begin sp_hold <= 1'b0; sp_hold_t <= '0; pi_idle_t <= 4'd8; sp_hold_wd <= '0; end
+    else begin
+        if (pi_eng_busy) pi_idle_t <= '0; else if (pi_recent && sp_tick) pi_idle_t <= pi_idle_t + 4'd1;
+        if (sp_defer) begin sp_hold <= 1'b1; sp_hold_wd <= rx_wdata[24:0]; sp_hold_t <= '0; end
+        else if (sp_st_w && rx_wdata[1]) sp_hold <= 1'b0;                    // halt set: the held start is void
+        else if (sp_release) sp_hold <= 1'b0;
+        if (sp_hold && !sp_hold_t[6] && sp_tick) sp_hold_t <= sp_hold_t + 7'd1;
+    end
+end
 always_ff @(posedge clk) begin
     x_ack <= 0;
     if (rst) begin xs <= X_IDLE; bus_errors <= 0; end
@@ -324,35 +388,63 @@ always_ff @(posedge clk) begin
         else if (x_audio) xs <= X_AUDIO;
         else if (x_tcm) xs <= X_TCM;
         else if (x_mon) xs <= X_MON;
-        else if (x_mi || x_pi) begin x_rdata <= mi_w_rd; if (x_we) xs <= X_MIW1; else x_ack <= 1; end
+        else if (x_mi || x_pi) begin if (x_we) xs <= X_MIW1; else x_ack <= 1; end
         else if (x_vi) xs <= x_we ? X_VIW : X_VIR;
-        else if (x_ai) begin x_rdata <= ai_rd; if (x_we) xs <= X_MIW1; else x_ack <= 1; end
-        else if (x_si) begin x_rdata <= si_rd; if (x_we) xs <= X_MIW1; else x_ack <= 1; end
+        else if (x_ai) begin if (x_we) xs <= X_MIW1; else x_ack <= 1; end
+        else if (x_si) begin if (x_we) xs <= X_MIW1; else x_ack <= 1; end
         else if (x_pif) xs <= X_PIF;
-        else if (x_d2 || x_rom || x_psw) begin if (x_we && (x_rom || d2_flash || (x_psw && !io_ps))) begin x_rdata <= 0; x_ack <= 1; end else xs <= X_CART; end
-        else if (x_grom) begin x_rdata <= 0; x_ack <= 1; end
-        else if (x_rsp) begin rx_wdata <= x_wdata; rx_addr <= x_addr[6:2]; rx_we <= x_we; xs <= X_RSP; end
-        else begin x_rdata <= 0; x_ack <= 1; if (bus_errors != 16'hFFFF) bus_errors <= bus_errors + 16'd1; end
+        else if (x_d2 || x_rom || x_psw || x_psh) begin
+            if (x_we && ((x_rom && !x_psw && !x_psh) || (x_d2 && d2_flash) || (x_psw && !io_ps))) x_ack <= 1;
+            else if (!x_we && x_rom_pi && pi_busy != 7'd0) xs <= X_PIR;           // (a read while a write goes on: its word, from the block RAM)
+            else xs <= X_CART;
+        end
+        else if (x_grom) x_ack <= 1;
+        else if (x_rsp || x_spr || x_sppc || x_dpcr) begin
+            rx_wdata <= x_wdata; rx_we <= x_we; xs <= X_RSP;
+            rx_addr <= x_rsp ? x_addr[6:2] : {x_dpcr, x_sppc, x_dpcr ? 1'b0 : x_addr[4], x_addr[3:2]};
+        end
+        else begin x_ack <= 1; if (bus_errors != 16'hFFFF) bus_errors <= bus_errors + 16'd1; end
     end
     X_REGS: if (!bus_r_req) xs <= X_REGD;            // (the geom and audio cores' accesses go first)
-    X_REGD: begin x_rdata <= r_rdata; x_ack <= 1; xs <= X_IDLE; end
-    X_AUDIO: if (a_s_ack) begin x_rdata <= a_s_dat_r; x_ack <= 1; xs <= X_IDLE; end
+    X_REGD: begin x_ack <= 1; xs <= X_IDLE; end
+    X_AUDIO: if (a_s_ack) begin x_ack <= 1; xs <= X_IDLE; end
     X_MON:  xs <= X_MOND;
-    X_MOND: begin x_rdata <= mon_rd; x_ack <= 1; xs <= X_IDLE; end
+    X_MOND: begin x_ack <= 1; xs <= X_IDLE; end
     // (a store to the MI waits two cycles for its effect on the line to be in the CPU's clock: rcp_mi.sv)
-    X_VIR: begin x_rdata <= vi_rd; x_ack <= 1; xs <= X_IDLE; end
+    X_VIR: begin x_ack <= 1; xs <= X_IDLE; end
     X_PIF:  if (!si_busy) xs <= x_we ? X_MIW2 : X_PIFR;          // (the write is done in this cycle: rcp_si.sv's c_wr_s)
-    X_PIFR: begin x_rdata <= si_q; x_ack <= 1; xs <= X_IDLE; end
-    X_CART: if (io_ack) begin x_rdata <= pa_dat_r; x_ack <= 1; xs <= X_IDLE; end
+    X_PIFR: begin x_ack <= 1; xs <= X_IDLE; end
+    X_CART: if (io_ack) begin x_ack <= 1; xs <= X_IDLE; end
+    X_PIR:  begin x_ack <= 1; xs <= X_IDLE; end
     X_VIW: xs <= X_MIW1;                            // (the write is done in this cycle: rcp_vi.sv's wr_s)
     X_MIW1: xs <= X_MIW2;
     X_MIW2: begin x_ack <= 1; xs <= X_IDLE; end
     X_TCM:  xs <= X_TCMD;
-    X_TCMD: begin x_rdata <= t_dat_r; x_ack <= 1; xs <= X_IDLE; end
-    X_RSP:  if (rsp_x_go) begin x_rdata <= rsp_x_rdata; x_ack <= 1; xs <= X_IDLE; end
+    X_TCMD: begin x_ack <= 1; xs <= X_IDLE; end
+    X_RSP:  if (rsp_x_go) begin x_ack <= 1; xs <= X_IDLE; end
     default: xs <= X_IDLE;
     endcase
 end
+always_ff @(posedge clk) begin
+    if (pi_busy != 7'd0) pi_busy <= pi_busy - 7'd1;
+    if (xs == X_IDLE && x_req && !x_ack && x_rom_pi && x_we && pi_busy == 7'd0) begin pi_mem[0] <= x_wdata; pi_busy <= 7'd111; end
+    pi_q <= pi_mem[0];
+    if (rst) pi_busy <= 7'd0;
+end
+// The read data, x_ack's: cpu_port takes it only with the ack, and only for a read (a store's ack carries nothing), so it is
+// loaded at every cycle with what the state answers -- the device's word in a read's last state, 0 where a read is answered
+// from X_IDLE with nothing -- and not held in between (a hold was one more input of each bit's select)
+always_ff @(posedge clk)
+    case (xs)
+    X_IDLE:  x_rdata <= (x_mi || x_pi) ? mi_w_rd : x_ai ? ai_rd : x_si ? si_rd : 32'd0;
+    X_MOND:  x_rdata <= mon_rd;
+    X_VIR:   x_rdata <= vi_rd;
+    X_PIFR:  x_rdata <= si_q;
+    X_CART:  x_rdata <= pa_dat_r;
+    X_PIR:   x_rdata <= pi_q;
+    X_RSP:   x_rdata <= rsp_x_rdata;
+    default: x_rdata <= r_rdata;                    // X_REGD's (X_AUDIO and X_TCMD are not reached: no audio core, no TCM)
+    endcase
 assign xr_go = xs == X_REGS && !bus_r_req;
 
 // ---------------------------------------------------------------- registers, bus
@@ -362,9 +454,9 @@ logic [31:0] br_wdata;
 logic        su_valid, su_ready;
 logic [31:0] su_data;
 logic        cmd_valid, cmd_ready;
-logic [31:0] cmd_data, mrdp_sync, mrdp_load;
-logic [15:0] mrdp_unknown;
-logic        mrdp_idle;
+logic [31:0] cmd_data, rdp_sync, rdp_load;
+logic [15:0] rdp_unknown;
+logic        rdp_idle, rdp_tmem_busy;
 logic        r_uart_we, uart_rx_pop, uart_rxempty, uart_txfull;
 logic [7:0]  r_uart_byte, uart_rx_byte;
 logic [31:0] fb_base_csr, dbg_geom_msg;
@@ -377,6 +469,9 @@ logic [11:0] fb_ys;                 // (2.10, up to 2.0: a serrated picture's fi
 logic        fb_gamma, fb_tall, fb_pal, tv_pal, vi_pal_rq;
 logic        fb_dma_enable, fb_vtg_enable, fb_mode, vblank;
 logic        gbc_on, gbc_trust, gbc_start, gbc_we, gbc_busy;
+wire         sn_wr, sn_rd;
+wire  [3:0]  sn_a;
+wire  [31:0] sn_wd, sn_q;
 logic [15:0] gbc_addr;
 logic [7:0]  gbc_wdata, gbc_rdata;
 mirlo_regs regs (.clk, .rst,
@@ -392,24 +487,37 @@ mirlo_regs regs (.clk, .rst,
     .br_complete_trigger(apf_bridge_complete_trigger), .br_current_address(apf_bridge_current_address),
     .br_command_result_code(apf_bridge_command_result_code),
     .br_host_reset_n(apf_bridge_host_reset_n), .br_host_loaded(apf_bridge_host_loaded),
-    .cont_key('{apf_input_cont4_key, apf_input_cont3_key, apf_input_cont2_key, apf_input_cont1_key}),
-    .cont_joy('{apf_input_cont4_joy, apf_input_cont3_joy, apf_input_cont2_joy, apf_input_cont1_joy}),
-    .cont_trig('{apf_input_cont4_trig, apf_input_cont3_trig, apf_input_cont2_trig, apf_input_cont1_trig}),
+    .ss_save_t(apf_ss_save_t), .ss_load_t(apf_ss_load_t), .ss_done_t(apf_ss_done_t), .ss_err(apf_ss_err), .ss_sup(apf_ss_sup),
+    .pad_clk(apf_pad_clk), .pad_we(apf_pad_we), .pad_wa(apf_pad_wa), .pad_wd(apf_pad_wd),
     .ia_address(apf_interact_address), .ia_data(apf_interact_data), .ia_wr(apf_interact_wr), .ia_q(apf_interact_q),
-    .ia_crop_v(vid_crop_v), .ia_crop_r(vid_crop_r),
+    .ia_an_mode(an_mode), .ia_an_own(an_own),
+    .ia_crop_v(vid_crop_v), .ia_crop_r(vid_crop_r), .ia_crop_l(vid_crop_l), .ia_deblur(vid_deblur), .ia_out32(vid_out32),
     .vblank, .fb_base(fb_base_csr), .fb_width, .fb_y0, .fb_rows, .fb_px0, .fb_pw, .fb_xs, .fb_ys, .fb_nw, .fb_tall, .fb_gamma, .fb_pal, .tv_pal, .fb_dma_enable, .fb_vtg_enable, .fb_mode,
     .bus_errors, .geom_irq, .game_irq, .geom_run, .dbg_geom_msg,
     .su_valid, .su_ready, .su_data, .cmd_valid, .cmd_ready, .cmd_data,
-    .mrdp_sync_count(mrdp_sync), .mrdp_load_count(mrdp_load), .mrdp_unknown_ops(mrdp_unknown), .mrdp_idle,
+    .rdp_sync_count(rdp_sync), .rdp_load_count(rdp_load), .rdp_unknown_ops(rdp_unknown), .rdp_idle,
     .uart_we(r_uart_we), .uart_byte(r_uart_byte), .uart_txfull, .uart_rx_pop, .uart_rx_byte, .uart_rxempty,
-    .mon_sp, .mon_field, .mon_dp, .mon_own, .mon_rcp, .mon_irq,
+    .mon_sp, .mon_field, .mon_dp, .mon_own, .mon_rcp, .mon_irq, .pi_eng_busy, .up_b12,
     .mon_mi, .mi_line, .mi_w_mi(mi_op && x_mi), .mi_w_pi(mi_op && x_pi), .mi_w_we(x_we), .mi_w_a(x_addr[3:2]), .mi_w_wd(x_wdata), .mi_w_rd,
     .d_req, .d_we, .d_adr, .d_ps, .d_sel, .d_wdata, .d_rdata(pa_dat_r), .d_ack,
-    .io_req(xs == X_CART), .io_we(x_we), .io_adr, .io_ps(io_ps && (x_rom || x_psw)), .io_wd(x_wdata), .io_ack, .d2_flash, .ps_ready,
+    .mi_rep_on, .mi_rep_cnt, .mi_rep_done,
+    .io_req(xs == X_CART), .io_we(x_we), .io_adr, .io_ps(io_ps && (x_rom || x_psw || x_psh || x_d2)), .io_wd(x_wdata), .io_be(x_strb), .io_ack, .d2_flash, .ps_ready,
     .mon_vi, .vi_thr, .vi_irq, .vi_chg, .vi_clr,
     .mon_ai, .ai_irq, .ai_clr, .ai_chg, .ai_dac, .ai_step_we, .ai_step_wd,
     .si_irq, .si_clr, .si_ev, .si_done,
+    .sn_wr, .sn_rd, .sn_a, .sn_wd, .sn_q,
     .gbc_on, .gbc_trust, .gbc_start, .gbc_we, .gbc_addr, .gbc_wdata, .gbc_busy, .gbc_rdata);
+
+// ---------------------------------------------------------------- the SNAC port as the console's PIF
+`ifdef MIRLO_NO_ANALOGIZER
+// (fork) the block's ID reads 0, so the runtime takes it for absent (n64rt_snac_hw)
+assign sn_q = 32'd0;
+assign {sn_en, sn_p30_dir, sn_p30_oe, sn_p31_dir, sn_p31_oe, sn_b0_dir, sn_b0_oe, sn_b0_o} = '0;
+`else
+an_snac_pif #(.CLK_HZ(62_500_000)) snac (.clk, .rst, .sel_wr(sn_wr), .sel_rd(sn_rd), .a(sn_a), .wd(sn_wd), .rd(sn_q), .own(an_own),
+    .en(sn_en), .p30_dir(sn_p30_dir), .p30_oe(sn_p30_oe), .p31_dir(sn_p31_dir), .p31_oe(sn_p31_oe), .b0_dir(sn_b0_dir), .b0_oe(sn_b0_oe),
+    .b0_o(sn_b0_o), .dq_in(sn_dq));
+`endif
 
 // ---------------------------------------------------------------- the Game Boy cartridge slot
 gb_cart gbcart (.clk, .rst, .on(gbc_on), .trust(gbc_trust), .start(gbc_start), .we(gbc_we), .addr(gbc_addr),
@@ -449,20 +557,20 @@ logic [23:0] dpc_start, dpc_end, dpc_end_rd, dpc_current;
 logic        dpc_start_ok;
 // (MIRLO_RSP_LANES: 8, or 4 -- rsp.md)
 `ifndef MIRLO_RSP_LANES
-`define MIRLO_RSP_LANES 8
+`define MIRLO_RSP_LANES 4
 `endif
 // (MIRLO_RSP_MULW, with 4 lanes: the multiplies on eight)
 localparam bit RSP_MULW = 1'b1;
 rsp_top #(.LANES(`MIRLO_RSP_LANES), .MULW(RSP_MULW), .DIV_ROM(`MIPS_INIT_RSP_DIV)) rsp (.clk, .rst,
-    .h_we(rsp_x_go && rx_we && !rx_addr[4]), .h_rd(rsp_x_go && !rx_we && !rx_addr[4]), .h_addr(rx_addr[3:0]), .h_wdata(rx_wdata), .h_rdata(rsp_h_rdata),
+    .h_we((rsp_x_go && rx_we && !rx_addr[4] && !sp_defer) || sp_release), .h_rd(rsp_x_go && !rx_we && !rx_addr[4]), .h_addr(sp_release ? 4'd4 : rx_addr[3:0]), .h_wdata(sp_release ? {7'd0, sp_hold_wd} : rx_wdata), .h_rdata(rsp_h_rdata),
     .h_ready(rsp_h_ready), .irq(rsp_irq),
     .r_valid(rsp_r_valid), .r_we(rsp_r_we), .r_addr(rsp_r_addr), .r_wdata(rsp_r_wdata),
     .r_ready(p_ready[3]), .r_rvalid(p_rvalid[3]), .r_rdata(p_rdata),
     .dpc_start_we(rsp_dpc_start_we), .dpc_end_we(rsp_dpc_end_we), .dpc_status_we(rsp_dpc_status_we), .dpc_wdata(rsp_dpc_wdata),
     .dpc_start({8'd0, dpc_start}), .dpc_end({8'd0, dpc_end_rd}), .dpc_current({8'd0, dpc_current}), .dpc_status,
     .dx_addr(dpc_dx_addr), .dx_data(dpc_dx_data),
-    .halted(rsp_halted), .unimpl(rsp_unimpl),
-    .tr_e(), .tr_e_pc(), .tr_e2(), .tr_e_we(), .tr_e_wr(), .tr_we(), .tr_wr(), .tr_val(), .tr_v(), .tr_vp());
+    .halted(rsp_halted), .task_aud(rsp_task_aud), .unimpl(rsp_unimpl),
+    .tr_e(), .tr_e_pc(), .tr_e2(), .tr_e_we(), .tr_e_wr(), .tr_we(), .tr_wr(), .tr_val(), .tr_mw(), .tr_v(), .tr_vp());
 assign cpu_irq     = mon_own ? (mon_mi ? mi_line : mon_rcp) : (game_irq | rsp_irq);       // (the monitor's: the game's own IP2 is the monitor's line)
 assign mon_sp      = rsp_irq;
 assign p_valid[3]  = rsp_r_valid;
@@ -487,10 +595,11 @@ assign dpc_end_we    = rsp_dpc_end_we    || (dpc_h_w && rx_addr[1:0] == 2'd1);
 assign dpc_status_we = rsp_dpc_status_we || (dpc_h_w && rx_addr[1:0] == 2'd3);
 assign dpc_wdata     = dpc_h_w ? rx_wdata : rsp_dpc_wdata;
 rcp_dpc_view dpc_view (.clk, .rst, .end_we(dpc_end_we), .status_we(dpc_status_we), .wdata(dpc_wdata), .sync_full(mon_dp),
+    .cmd_busy(cmd_valid || !rdp_idle), .tmem_busy(rdp_tmem_busy),
     .st_raw(dpc_st_raw), .cur(dpc_current), .end_(dpc_end), .start_ok(dpc_start_ok), .st(dpc_status));
 rdp_dpc dpc (.clk, .rst, .start_we(dpc_start_we), .end_we(dpc_end_we), .status_we(dpc_status_we), .wdata(dpc_wdata),
     .start(dpc_start), .end_(dpc_end), .end_rd(dpc_end_rd), .current(dpc_current), .status(dpc_st_raw),
-    .rdp_busy(cmd_valid || !mrdp_idle),
+    .rdp_busy(cmd_valid || !rdp_idle),
     .m_valid(p_valid[5]), .m_addr(dpc_m_addr), .m_ready(p_ready[5]), .m_rvalid(p_rvalid[5]), .m_rdata(p_rdata),
     .dx_addr(dpc_dx_addr), .dx_data(dpc_dx_data),
     .c_valid(su_valid), .c_data(su_data), .c_ready(su_ready));
@@ -513,65 +622,58 @@ assign a_s_ack = 1'b0; assign a_s_dat_r = '0; assign t_dat_r = '0;
 logic [31:0] dbg_geom_pc, dbg_aud_state, dbg_aud_pc;
 assign dbg_geom_pc = '0; assign dbg_aud_state = {30'd0, rsp_unimpl, rsp_halted}; assign dbg_aud_pc = '0;
 
-// ---------------------------------------------------------------- MRDP
+// ---------------------------------------------------------------- RDP
 logic        m_cmd_valid, m_cmd_ready, m_cmd_we, m_wdata_valid, m_wdata_ready, m_rdata_valid;
 logic [31:0] m_cmd_addr, m_wdata, m_rdata;
 logic [3:0]  m_wdata_we;
 // the RDP for the N64's command stream (rtl/rdp): its addresses are the
 // N64's, in the 8 MiB of RDRAM at SDRAM 0x4380_0000
 logic [31:0] rdp_addr;
-rdp_top rdp (.clk, .rst,
+rdp_top rdp (.clk, .rst, .dither_off(vid_out32), .shadow_en(vid_out32),
     .cmd_valid, .cmd_ready, .cmd_data,
     .m_cmd_valid, .m_cmd_ready, .m_cmd_we, .m_cmd_addr(rdp_addr),
     .m_wdata_valid, .m_wdata_ready, .m_wdata, .m_wdata_we,
     .m_rdata_valid, .m_rdata,
-    .sync_count(mrdp_sync), .sync_ev(mon_dp), .load_count(mrdp_load), .unknown_ops(mrdp_unknown), .idle(mrdp_idle));
-// (bit 23: the RDP's hidden-bit plane, 1 MiB below the RDRAM -- lang/c/mrdp/mrdp.h, layout.h)
-assign m_cmd_addr = {6'd0, rdp_addr[23] ? 24'hDC_0000 + {6'd0, rdp_addr[19:2]} : 24'hE0_0000 + {3'd0, rdp_addr[22:2]}, 2'b00};
-port_mrdp pm (.clk, .rst, .m_cmd_valid, .m_cmd_we, .m_cmd_addr, .m_cmd_ready, .m_wdata_valid, .m_wdata, .m_wdata_we,
+    .sync_count(rdp_sync), .sync_ev(mon_dp), .load_count(rdp_load), .unknown_ops(rdp_unknown), .idle(rdp_idle),
+    .tmem_busy(rdp_tmem_busy));
+// (bit 23: the RDP's hidden-bit plane, 1 MiB below the RDRAM -- lang/c/rdp/rdp.h, layout.h)
+// (bit 24: the shadow plane of a 16-bit colour image, a byte for each pixel: a plane word, number rdp_addr[21:2] = the colour image's byte
+// address / 8, is for four pixels, two colour words. 2 MiB at SDRAM 0x0320_0000: the number's top bit exclusive-ored into its bit 18, so that
+// two images 4 MiB apart share plane space; the bank of a plane word is the other of its colour words' (the colour word's bank is the
+// address's bits 12:11, the number's 9:8; the number's bit 10 is the column's top bit), so that the scan-out, which reads a plane word
+// and the colour words it serves by turns, has them in two banks, and neither is the hidden plane's. n64_video.sv has the same map.)
+wire [19:0] sh_n = rdp_addr[21:2];
+wire [18:0] sh_w = {sh_n[18:11] ^ {sh_n[19], 7'd0}, sh_n[9:8] ^ 2'b01, sh_n[10], sh_n[7:0]};
+assign m_cmd_addr = {6'd0, rdp_addr[24] ? 24'hC8_0000 + {5'd0, sh_w} : rdp_addr[23] ? 24'hDC_0000 + {6'd0, rdp_addr[19:2]} : 24'hE0_0000 + {3'd0, rdp_addr[22:2]}, 2'b00};
+port_rdp pm (.clk, .rst, .m_cmd_valid, .m_cmd_we, .m_cmd_addr, .m_cmd_ready, .m_wdata_valid, .m_wdata, .m_wdata_we,
     .m_wdata_ready, .m_rdata_valid, .m_rdata,
     .p_valid(p_valid[2]), .p_we(p_we[2]), .p_addr(p_addr[2]), .p_wdata(p_wdata[2]), .p_be(p_be[2]),
-    .p_ready(p_ready[2]), .p_rvalid(p_rvalid[2]), .p_rdata);
+    .p_ready(p_ready[2]), .p_rvalid(p_rvalid[2]), .p_rdata(p_rdata));
 assign p_urgent[2] = 0;
 
 // ---------------------------------------------------------------- the Pocket's bridge
-// Its addresses (apf_wishbone_master's words; 0 is the SDRAM's first), as
-// docs/mips.md has them ("The memory of an N64 game"), by their megabyte. A
-// write:
-//   below 1 MiB         to the SDRAM, at that address: the program
-//   1 MiB to 33 MiB     to the PSRAM, at the address mod 32 MiB: the ROM's
-//                       first 32 MiB (the die's word: the address's word mod
-//                       8 M, as the PI's engine and the CPU's cartridge reads
-//                       have it -- no adder)
-//   33 MiB to 65 MiB    to the SDRAM at the address less 32 MiB: the rest of
-//                       a ROM of up to 64 MiB, at 1 MiB to 33 MiB
-//   anything else       to the SDRAM, at the address's low 26 bits
-// A read is always the SDRAM's, at the address's low 26 bits: the Pocket
-// reads back the nonvolatile slots, and nothing of a ROM.
-// So no byte of a ROM reaches the SDRAM from 33 MiB on, where the
-// accessories' and the saves' slots are: data.json has them at their SDRAM
-// address with bit 26 set (113 MiB up), and the Pocket reads a nonvolatile
-// one back from there when the core quits.
-// What is written from 56 MiB to 64 MiB, the RDRAM's place, goes to the SDRAM
-// at that address as well, first. A ROM's bytes do no harm in the RDRAM
-// before the game starts, and the save slots of a data.json older than this
-// map (they were at the RDRAM's top) are read back as they were loaded --
-// with any game that leaves that memory alone.
+// The Pocket writes ROM bytes 0..30 MiB to PSRAM bytes 2..32 MiB.
+// The rest goes to SDRAM bytes 1..35 MiB. Nonvolatile bridge
+// addresses stay unchanged: the cart save is remapped to PSRAM 1.25 MiB,
+// and the Controller Pak to 1 MiB + 32 KiB; three more 32 KiB regions are reserved.
 logic        pa_ack, pa_done;
-wire  [6:0]  br_mib = wishbone_master_adr[24:18];
-wire         br_lo  = br_mib != 7'd0 && (br_mib[6:5] == 2'd0 || br_mib == 7'd32);       // 1 to 32: the PSRAM's
-wire         br_hi  = br_mib[6:5] == 2'd1 ? br_mib != 7'd32 : br_mib == 7'd64;            // 33 to 64
-wire         br_rd  = br_mib[6:3] == 4'b0111;                                       // 56 to 63: the SDRAM's own write first
-wire         br_two = wishbone_master_we && br_hi && br_rd;
-wire         br_mv  = wishbone_master_we && br_hi && (!br_rd || pa_done);          // to the SDRAM less 32 MiB
-wire  [6:0]  br_mm  = br_mib - 7'd32;
-wire  [29:0] br_adr = br_mv ? {wishbone_master_adr[29:24], br_mm[5:0], wishbone_master_adr[17:0]} : wishbone_master_adr;
+wire [6:0]   br_mib = wishbone_master_adr[24:18];
+wire         br_rom_ps = br_mib >= 7'd1 && br_mib <= 7'd30;
+wire         br_rom_sdr = br_mib >= 7'd31 && br_mib <= 7'd64;
+wire         br_save = br_mib == 7'h73;
+wire         br_save_cart = br_save && wishbone_master_adr[17:15] == 3'd1;
+wire         br_two = 1'b0;
+wire         br_ps_rom = br_rom_ps;
+wire [6:0]   br_mm = br_rom_ps ? br_mib + 7'd1 : br_mib - 7'd30;
+wire [17:0]  br_save_off = wishbone_master_adr[17:0] + (br_save_cart ? 18'h08000 : 18'd0);
+wire [29:0]  br_adr = br_save ? {6'd0, 6'd1, br_save_off} :
+                        (br_ps_rom || br_rom_sdr) ? {wishbone_master_adr[29:24],br_mm[5:0],wishbone_master_adr[17:0]} : wishbone_master_adr;
 // MIRLO_PI: the PI's engine (rcp_mi.sv) is a second master of this port, while the bridge is idle (pa_dma: its access)
 logic        pa_dma;
 always_ff @(posedge clk) begin
     if (rst) pa_dma <= 1'b0;
     else if (pa_dma) begin if (pa_ack) pa_dma <= 1'b0; end
-    else if ((d_req || ai_req || si_req) && !wishbone_master_cyc) pa_dma <= 1'b1;
+    else if ((d_req || ai_req || si_req) && !wishbone_master_cyc && !wishbone_master_pending) pa_dma <= 1'b1;
 end
 // MIRLO_AI: the AI's reader (rcp_ai.sv) is a third: a read, first when both ask (it is rare and must not wait for a copy),
 // but not between the engine's read and its write of a word (pa_dat_r)
@@ -591,11 +693,10 @@ assign ai_ack = pa_dma && pa_ack && pa_ai;
 assign si_ack = pa_dma && pa_ack && pa_si;
 wire         pd_req = pa_si ? si_req : pa_ai ? ai_req : d_req;
 wire  [23:0] pd_adr = pa_si ? si_adr : pa_ai ? ai_adr : d_adr;
-// The port is the PSRAM's only master (x_*): the bridge's writes from 1 MiB to 33 MiB, and the engine's reads of a ROM's first
-// 32 MiB (its copies, the game CPU's words)
+// The bridge and PI share the PSRAM port.
 logic        pa_x_valid, pa_x_ack;
 logic [31:0] ps_x_rdata;
-wire         pa_x_sel = pa_dma ? !pa_ai && !pa_si && d_ps : wishbone_master_we && br_lo;
+wire         pa_x_sel = pa_dma ? !pa_ai && !pa_si && d_ps : (br_save || br_ps_rom);
 port_apf pa (.clk, .rst, .cyc(pa_dma ? pd_req : wishbone_master_cyc), .stb(pa_dma || wishbone_master_stb), .we(pa_dma ? (pa_si ? si_we : d_we && !pa_ai) : wishbone_master_we),
     .adr(pa_dma ? {6'd0, pd_adr} : br_adr), .dat_w(pa_dma ? (pa_si ? si_wdata : d_wdata) : wishbone_master_dat_w), .sel(pa_dma ? d_sel : wishbone_master_sel),
     .ack(pa_ack), .dat_r(pa_dat_r),
@@ -609,10 +710,14 @@ end
 assign wishbone_master_ack   = pa_ack && !pa_dma && (!br_two || pa_done);
 assign wishbone_master_dat_r = pa_dat_r;
 assign wishbone_master_err = 1'b0;
-assign p_urgent[4] = 0;
+// The arbiter's apf_force separately preempts for a pending bridge request,
+// including any PI/AI/SI access that already owns this shared port. Port 4
+// Bridge requests retain strict preemption; other users of port 4 use
+// normal round-robin priority.
+assign p_urgent[4] = 1'b0;
 
 // ---------------------------------------------------------------- the PSRAMs
-// a word at a time, the bridge's port's accesses: it holds one until its ack; the word is the port's SDRAM word's 23 low bits
+// Bridge/PI accesses use the asynchronous PSRAM controller.
 logic [5:0]  ps_o_a;
 logic [31:0] ps_o_dq, ps_i_dq;
 logic        ps_o_dq_oe, ps_o_adv_n, ps_o_oe_n, ps_o_we_n, ps_o_cre;
@@ -637,7 +742,7 @@ rcp_vi vi (.clk, .rst, .sc_line(vi_line), .sc_latch(vi_latch), .tv_pal, .tv_def(
     .irq(vi_irq), .chg(vi_chg), .base(vi_base), .il(vi_il), .black(vi_blk), .gamma(vi_gm), .aa(vi_aa), .divot(vi_dv), .dedither(vi_dd));
 // ---------------------------------------------------------------- the AI (MIRLO_AI: rcp_ai.sv)
 // The Pocket's audio FIFO has two writers: the CSR's (the runtime's software AI, a program's) and the AI's
-rcp_ai ai (.clk, .rst, .a(x_addr[4:2]), .wd(x_wdata), .wr_s(ai_op && x_we), .rd(ai_rd), .clr(ai_clr), .irq(ai_irq), .chg(ai_chg),
+rcp_ai #(.LP(AI_LP)) ai (.clk, .rst, .a(x_addr[4:2]), .wd(x_wdata), .wr_s(ai_op && x_we), .rd(ai_rd), .clr(ai_clr), .irq(ai_irq), .chg(ai_chg),
     .step_we(ai_step_we), .step_wd(ai_step_wd), .dac(ai_dac), .fill(apf_audio_buffer_fill[9:0]), .fw(ai_fw), .fd(ai_fd),
     .req(ai_req), .adr(ai_adr), .ack(ai_ack), .rdata(pa_dat_r));
 // ---------------------------------------------------------------- the SI (MIRLO_SI: rcp_si.sv)
@@ -656,11 +761,14 @@ wire        vi_gam  = mon_vi ? vi_gm : fb_gamma;
 localparam bit VIDEO_N64FB = 1'b1;  // the framebuffer is the game's: RGBA5551, the left pixel in the high half
 n64_video #(.ORIGIN_MASK(24'hFFFFFF), .N64FB(VIDEO_N64FB)) video (.clk, .rst, .clk_vid, .rst_vid,
     .enable(fb_en), .vi_origin(fb_base[25:0]), .vi_il(mon_vi && vi_il), .vblank,
-    .vi_width(fb_width), .vi_black(1'b0), .vi_pal(mon_vi ? vi_pal_rq : fb_pal), .tv_pal, .gamma(vi_gam), .vi_aa(mon_vi && vi_aa), .vi_divot(mon_vi && vi_dv), .vi_dedither(mon_vi && vi_dd), .crop_v(vid_crop_v), .crop_r(vid_crop_r), .vi_lines(9'd240), .vi_px0(fb_px0), .vi_pw(fb_pw), .vi_y0(fb_y0), .vi_rows(fb_rows), .vi_xs(fb_xs), .vi_ys(fb_ys), .vi_nw(fb_nw), .osd_en(1'b0), .fps_en(1'b0), .osd_val('0),
+    .vi_width(fb_width), .vi_px32(fb_tall), .vi_black(1'b0), .vi_pal(mon_vi ? vi_pal_rq : fb_pal), .tv_pal, .gamma(vi_gam), .vi_aa(mon_vi && vi_aa), .vi_divot(mon_vi && vi_dv), .vi_dedither(mon_vi && vi_dd), .vi_deblur(vid_deblur), .vi_out32(vid_out32), .crop_v(vid_crop_v), .crop_r(vid_crop_r), .crop_l(vid_crop_l), .vi_lines(9'd240), .vi_px0(fb_px0), .vi_pw(fb_pw), .vi_y0(fb_y0), .vi_rows(fb_rows), .vi_xs(fb_xs), .vi_ys(fb_ys), .vi_nw(fb_nw), .osd_en(1'b0), .fps_en(1'b0), .osd_val('0),
     .m_valid(p_valid[0]), .m_addr(p_addr[0]), .m_urgent(p_urgent[0]), .m_ready(p_ready[0]),
     .m_rvalid(p_rvalid[0]), .m_rdata(p_rdata),
     .vi_line(vi_line), .vi_frame(mon_field), .vi_latch,
-    .vga_r, .vga_g, .vga_b, .vga_hsync, .vga_vsync, .vga_de, .vga_skip);
+    .picture_x(video_x), .picture_y(video_y), .picture_w(video_w), .picture_h(video_h),
+    .frame_woven(video_woven), .frame_ann(video_ann),
+    .vga_r, .vga_g, .vga_b, .vga_hsync, .vga_vsync, .vga_de, .vga_skip, .vga_woven,
+    .no_weave(an_own && an_mode >= 3'd1 && an_mode <= 3'd5));
 assign p_we[0] = 0; assign p_wdata[0] = 0; assign p_be[0] = 4'hF;
 
 endmodule

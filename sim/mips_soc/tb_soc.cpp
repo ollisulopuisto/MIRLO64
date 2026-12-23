@@ -1,5 +1,5 @@
 // MIRLO's MIPS SoC (rtl/soc/mirlo_mips.sv) under Verilator: the game CPU,
-// the geom core, the audio core, MRDP, the scan-out, the SDRAM controller +
+// the geom core, the audio core, RDP, the scan-out, the SDRAM controller +
 // PHY -- all RTL -- against the SDR chip model of tb_sdr.cpp (with its
 // protocol checks). The program is put where the Pocket loads data slot 0
 // (SDRAM 0x4000_0000); the Pocket's reset exit comes LOAD_AT sys cycles in
@@ -18,10 +18,19 @@
 //                    is, at the bridge's 1 MiB, and prog.bin a slot of its
 //                    own (3) at 0. The core's table has the ROM's size for
 //                    slot 0 and the program's for slot 3
-//   SLOT<n>=<file>   slot n's file (1 the save, 2 the Controller Pak, 4 the save-type database), after
+//   SLOT<n>=<file>   slot n's file (1 the save, 2 the Controller Pak, 4 the save-type database, 10 the GameShark picker's cheat database), after
 //                    the others --
 //                    SLOTS_FIRST=1: before them
 //   INTERACT=<address>:<value>[,...]  the Pocket writes the core's settings (interact.json addresses, 0x10000108 is "Controller 1 pak")
+//   INTERACT_AT=<frame>:<address>:<value>[,...]  the same, one write each, when the scan-out's frame <frame> is over (a setting
+//                    changed while the game runs, or an action chosen: 0x10000130:1 is "Restart Game")
+//   POCKET_FS=<dir> the Pocket's target commands for files the program asks by path (the Transfer Pak (SD)'s Game Boy saves,
+//                    n64rt_gbvirt.c): GETFILE gives the path of the file in slots 8 and 9 (SLOT<n>_PATH=<path>, else /Assets/gbc/common/
+//                    <the file's name>) and of the game's slot 0 (SLOT0_PATH=<path>, else /Assets/n64/common/<the ROM= file's name>), OPENFILE opens <dir><path> into the slot (created by flag 1), READ and WRITE move it
+//   (an OPENFILE of a file larger than its slot's data.json size_maximum prints "[pocket: ERROR File id [k] too large ...]": the framework's error)
+//   POCKET_NO_TRUNC=1  an OPENFILE of a file that exists with the set-size flag leaves its size alone (a Pocket that does not shorten it: a shorter write leaves the old tail)
+//   SLOT_AT=<frame>:<slot>:<file>[,...]  a slot's file the Pocket loads while the game runs (the core menu's "Load Transfer Pak 1":
+//                    slot 8 or 9), when that scan-out frame is over, through the bridge's port
 //   SLOTS_OUT=<dir>  when the run ends the Pocket quits the core: each
 //                    nonvolatile slot is read back through the port, as many
 //                    bytes as the program left in the core's table for it,
@@ -31,10 +40,20 @@
 // rest -- the slots' files -- goes through the bridge's port, a word at a
 // time. BRIDGE_ALL=1: all of it through the port, as the Pocket does it
 // (some 6 clocks a word).
+//   BRIDGE_ROM_PROBES=1  exercise selected ROM boundary words through the bridge
 //   VERIFY=1         when the load is over, and again at the end (then less
 //                    the program's megabyte and the saves), the chips'
 //                    models are compared with the files, each byte where
 //                    docs/mips.md says it is
+// The Pocket's save states (Sleep, Memories: target/pocket/core_top.sv, lang/n64rt/n64rt_state.c):
+//   SS_SAVE=<field>  the Pocket asks for a state at that field; when the core
+//                    answers, the state's block is read out into SS_OUT
+//                    (default <-o dir>/state.bin). SS_EXIT=1: the run ends then
+//   SS_LOAD=<file>   a state the Pocket copies in at the field SS_LOAD_AT
+//                    (default 60) and then asks the core to load
+//   SS_BRIDGE=1      the state read out and copied in through the bridge's
+//                    port, a word at a time, as the Pocket does (else straight
+//                    to and from the chip model)
 #include "Vsoc_sim_top.h"
 #include "Vsoc_sim_top___024root.h"
 #include "verilated.h"
@@ -178,7 +197,7 @@ static void chip_step()
 }
 
 // ---- the PSRAMs (AS1C8M16PL-70: two chips side by side as 32 bits, each two
-// dies of 4 M words; rtl/soc/psram.sv: die 0 the scan-out's woven picture, die 1 a 64 MiB ROM's last 16 MiB). What the chips see is what the PHY's
+// dies of 4 M words; rtl/soc/psram.sv selects them for the current layout). What the chips see is what the PHY's
 // registers hold, stepped twice a sys cycle (h: half cycles, 7.96 ns): after
 // clk's rising edge, and after its falling edge -- which is the chips' rising
 // clock edge when the PHY has the clock on. The checks are the datasheet's,
@@ -309,14 +328,22 @@ static void psram_step(bool neg)
 // from the `from`-th
 // (CPUTRACE, EXCSTAT, CPUSTAT, XTRACE, PCTOP: read by opts_load, at the start and again by a run resumed from a checkpoint -- CKPT)
 static long ct_from = -1, ct_count, ct_n, o_exc_per = 60, o_xtrace, o_pctop;
-static bool o_cstat, o_ctrace, o_excstat, o_pcprof;
+static bool o_cstat, o_ctrace, o_excstat, o_pcprof, o_cmodel;
+static uint32_t o_dump_pc;                       // RAMDUMP_AT
 static long o_pcprof_from, o_rcpstat;
 static uint32_t o_rcp_ilo, o_rcp_ihi;
 static bool ck_run;                     // this is a run from a checkpoint
 static bool o_pad_load = true;          // PAD.., PAD_MASH are to be read (at the start, and again by a run from a checkpoint)
 static FILE *o_ailog; static bool o_ailog_load = true;   // AILOG likewise (a run from a checkpoint: its own file, or none)
+static long o_ss_save, o_ss_load_at;    // SS_SAVE, SS_LOAD_AT (SS_LOAD, SS_OUT, SS_EXIT are read at their use): a run from a checkpoint's too
+static bool ss_bridge;
 static void opts_load()
 {
+    o_cmodel = getenv("CONMODEL") != nullptr;
+    o_dump_pc = getenv("RAMDUMP") && getenv("RAMDUMP_AT") ? (uint32_t)strtoul(getenv("RAMDUMP_AT"), 0, 16) : 0;
+    o_ss_save = getenv("SS_SAVE") ? atol(getenv("SS_SAVE")) : -1;
+    o_ss_load_at = getenv("SS_LOAD_AT") ? atol(getenv("SS_LOAD_AT")) : 60;
+    ss_bridge = getenv("SS_BRIDGE") != nullptr;
     o_cstat = getenv("CPUSTAT") != nullptr; o_ctrace = getenv("CPUTRACE") != nullptr; o_excstat = getenv("EXCSTAT") != nullptr;
     ct_from = -1; ct_n = 0;
     o_exc_per = o_excstat && atoi(getenv("EXCSTAT")) > 1 ? atoi(getenv("EXCSTAT")) : 60;
@@ -332,6 +359,23 @@ static void cpu_trace_step()
 {
     long &from = ct_from, &count = ct_count, &n = ct_n;
     if (from < 0) { const char *e = getenv("CPUTRACE"); from = atol(e); count = strchr(e, ',') ? atol(strchr(e, ',') + 1) : 1000; }
+    // CPUTRACE_AT=<pc>[,<before>]: the <before> (300) instructions and exceptions before the first retire at <pc>, and the first `count` from it
+    static const char *at_e = getenv("CPUTRACE_AT");
+    if (at_e) {
+        static const uint32_t at_pc = (uint32_t)strtoul(at_e, 0, 16); static const int nb = strchr(at_e, ',') ? atoi(strchr(at_e, ',') + 1) : 300;
+        static struct { char k; uint32_t pc, insn; unsigned rd, wr, code; uint32_t val; } ring[4096]; static int rn; static bool hit;
+        if (!hit) {
+            if (t->tr_exc) { auto &r = ring[rn++ & 4095]; r.k = 'x'; r.pc = t->tr_exc_pc; r.code = t->tr_exc_code; }
+            if (t->tr_retire) {
+                auto &r = ring[rn++ & 4095]; r.k = 'i'; r.pc = t->tr_pc; r.insn = t->tr_insn; r.wr = t->tr_wr; r.rd = t->tr_rd; r.val = (uint32_t)t->tr_val;
+                if (t->tr_pc == at_pc) {
+                    hit = true; from = n; count = 100;
+                    for (int i = rn - nb; i < rn; i++) { if (i < 0) continue; auto &q = ring[i & 4095];
+                        if (q.k == 'x') printf("[cpu      exception %u at %08x]\n", q.code, q.pc); else if (q.wr) printf("[cpu -%d %08x: %08x  r%u = %08x]\n", rn - i, q.pc, q.insn, q.rd, q.val); else printf("[cpu -%d %08x: %08x]\n", rn - i, q.pc, q.insn); }
+                }
+            }
+        }
+    }
     if (t->tr_exc && n >= from && n < from + count) printf("[cpu      exception %u at %08x]\n", t->tr_exc_code, t->tr_exc_pc);
     if (!t->tr_retire) return;
     if (n >= from && n < from + count) {
@@ -346,17 +390,21 @@ static void cpu_trace_step()
 static void exc_stat_step()
 {
     static long hist[32], tot, f_n; static bool vb_was; const long per = o_exc_per;
-    static long retired, ex_total;
+    static long retired, ex_total, mapped_pc;
     if (t->tr_exc) { hist[t->tr_exc_code & 31]++; tot++; ex_total++; }
-    if (t->tr_retire) retired++;
+    if (t->tr_retire) {
+        retired++;
+        const uint32_t pc = t->tr_pc, hi = pc >> 28;      // (an instruction of a mapped page: below 0x2000_0000, 0x5000_0000 - 0x7FFF_FFFF, 0xC000_0000 - 0xEFFF_FFFF)
+        if (pc < 0x20000000u || (hi >= 5 && hi <= 7) || (hi >= 12 && hi <= 14)) mapped_pc++;
+    }
     if (t->vblank && !vb_was && ++f_n % per == 0) {
         printf("[excstat fields %ld..%ld: %ld exceptions (%.1f a field)", f_n - per + 1, f_n, tot, (double)tot / per);
         static const char *nm[32] = { "int", "mod", "tlbl", "tlbs", "adel", "ades", "ibe", "dbe", "sys", "bp", "ri", "cpu", "ov", "tr", "", "fpe" };
         for (int i = 0; i < 32; i++) if (hist[i]) printf(" %s %ld", i < 16 && nm[i][0] ? nm[i] : "?", hist[i]);
-        printf("; %ld instructions retired]\n", retired);
+        printf("; %ld instructions retired, %ld of them from mapped pages]\n", retired, mapped_pc);
         fflush(stdout);
         for (int i = 0; i < 32; i++) hist[i] = 0;
-        tot = retired = 0;
+        tot = retired = mapped_pc = 0;
     }
     vb_was = t->vblank;
 }
@@ -422,11 +470,13 @@ static void cpu_stat_step(long sys)
     if (out || mark0) { for (int i = 0; i < C_N; i++) c[i] = 0; n = ret = idle = 0; f_n = f_sum = f_max = 0; }
 }
 
+#include "con_model.h"
+
 // ---- the Pocket's data slots (data.json) and its side of the bridge
-struct Slot { uint32_t addr = 0, size = 0; bool there = false, nv = false; std::vector<uint8_t> data, back; };
-static Slot slots[8];
+struct Slot { uint32_t addr = 0, size = 0, maxsize = 0; bool there = false, nv = false; std::vector<uint8_t> data, back; };
+static Slot slots[12];                              // (0-7 as data.json has them, 8 and 9 the Transfer Paks' ROMs, 10 the GameShark picker's database, 11 its file; the program's state is read back from slot 7's place)
 static std::vector<uint8_t> &img = slots[0].data;   // slot 0: the program / the game file (with ROM=: the ROM)
-static const uint32_t FILE_PSRAM_END = 33u << 20;   // (lang/mips/include/layout.h's LAYOUT_FILE_PSRAM
+static const uint32_t FILE_PSRAM_END = 31u << 20;   // (lang/mips/include/layout.h's LAYOUT_FILE_PSRAM
 static const uint32_t FILE_ROM_END = 65u << 20;     // and LAYOUT_FILE_MAX)
 static const int PROG_SLOT = 3;                     // with ROM=: the program's (data.json's "Runtime")
 static bool read_file(const char *path, std::vector<uint8_t> &d)
@@ -456,9 +506,10 @@ static bool read_data_json(const std::string &path)
         std::string o = j.substr(lo, hi - lo);
         size_t a = o.find("\"address\"");
         unsigned id = (unsigned)strtoul(o.c_str() + o.find(':', o.find("\"id\"")) + 1, nullptr, 0);
-        if (a == std::string::npos || id >= 8) continue;
+        if (a == std::string::npos || id >= 12) continue;
         slots[id].addr = (uint32_t)strtoul(o.c_str() + o.find('"', o.find(':', a)) + 1, nullptr, 0);
         slots[id].nv = o.find("\"nonvolatile\": true") != std::string::npos;
+        { size_t m = o.find("\"size_maximum\""); if (m != std::string::npos) slots[id].maxsize = (uint32_t)strtoul(o.c_str() + o.find('"', o.find(':', m)) + 1, nullptr, 0); }
         slots[id].there = true;
     }
     return slots[0].there;
@@ -467,19 +518,23 @@ static bool read_data_json(const std::string &path)
 struct BrJob { int slot; bool write; uint32_t addr; size_t off, len; };
 static std::deque<BrJob> br_jobs;
 static size_t br_pos;
-// Where the bridge's map puts a word the Pocket writes (rtl/soc/mirlo_mips.sv): the SDRAM below 1 MiB, the PSRAM from there to
-// 33 MiB (at the address mod 32 MiB: its word's bit 22 the die), the SDRAM at the address less 32 MiB up to 65 MiB, else the
-// SDRAM at the address's low 26 bits
+// ROM file bytes 1..31 MiB go to PSRAM at 2..32 MiB; 31..65 MiB go to SDRAM at 1..35 MiB.
 static void place(uint32_t a, uint32_t w)
 {
-    if (a >= (1u << 20) && a < FILE_PSRAM_END) { uint32_t x = (a / 4) & 0x7FFFFFu; psm[x >> 22][0][x & 0x3FFFFFu] = (uint16_t)(w >> 16); psm[x >> 22][1][x & 0x3FFFFFu] = (uint16_t)w; }
-    else if (a >= FILE_PSRAM_END && a < FILE_ROM_END) wr_word((a - (32u << 20)) / 4, w);
+    if (a >= (1u << 20) && a < FILE_PSRAM_END) { uint32_t x = (a + (1u << 20)) / 4; psm[x >> 22][0][x & 0x3FFFFFu] = (uint16_t)(w >> 16); psm[x >> 22][1][x & 0x3FFFFFu] = (uint16_t)w; }
+    else if (a >= FILE_PSRAM_END && a < FILE_ROM_END) wr_word((a - (30u << 20)) / 4, w);
     else wr_word((a & 0x3FFFFFFu) / 4, w);
 }
 static uint32_t placed(uint32_t a)
 {
-    if (a >= (1u << 20) && a < FILE_PSRAM_END) { uint32_t x = (a / 4) & 0x7FFFFFu; return (uint32_t)psm[x >> 22][0][x & 0x3FFFFFu] << 16 | psm[x >> 22][1][x & 0x3FFFFFu]; }
-    if (a >= FILE_PSRAM_END && a < FILE_ROM_END) return rd_word((a - (32u << 20)) / 4);
+    if (a >= (1u << 20) && a < FILE_PSRAM_END) { uint32_t x = (a + (1u << 20)) / 4; return (uint32_t)psm[x >> 22][0][x & 0x3FFFFFu] << 16 | psm[x >> 22][1][x & 0x3FFFFFu]; }
+    if (a >= FILE_PSRAM_END && a < FILE_ROM_END) return rd_word((a - (30u << 20)) / 4);
+    if ((a >> 20) == 0x73) {
+        uint32_t off = a & 0xfffffu;
+        if ((off >> 17) == 1) off += 0x20000u;
+        uint32_t x = (0x100000u + off) / 4;
+        return (uint32_t)psm[x >> 22][0][x & 0x3FFFFFu] << 16 | psm[x >> 22][1][x & 0x3FFFFFu];
+    }
     return rd_word((a & 0x3FFFFFFu) / 4);
 }
 // The chips' models against the files, each byte where the bridge's map puts its address. `end`: less what a program
@@ -603,6 +658,32 @@ static void dump_frame(const std::string &dir, long n)
     fclose(f);
 }
 
+// the save state's block (lang/mips/include/layout.h LAYOUT_STATE; target/pocket/core_top.sv SS_ADDR, SS_SIZE)
+static const uint32_t SS_SDRAM = 0x02300000u, SS_BRIDGE_ADDR = 0x06300000u, SS_BYTES = 0x00A00000u;
+static int ss_req;                  // 1 a save asked, 2 a load asked, 3 a load's copy under way, 4 a save's read-out under way
+static long ss_req_sys;
+static bool ss_done_was;
+static std::string ss_out;
+static void ss_write(const std::string &path, const std::vector<uint8_t> &d)
+{
+    FILE *f = fopen(path.c_str(), "wb");
+    if (!f || fwrite(d.data(), 1, d.size(), f) != d.size()) printf("[state: cannot write %s]\n", path.c_str());
+    else printf("[state: %zu bytes into %s]\n", d.size(), path.c_str());
+    if (f) fclose(f);
+    fflush(stdout);
+}
+
+// RAMDUMP=<file>: the game's 8 MiB of RDRAM (SDRAM 0x4380_0000), the N64's bytes. RAMDUMP_AT=<pc>: when the game CPU first retires an
+// instruction at <pc> (the game's entry, 80000400: what the boot left for it) instead of as the run ends, and the run stops there
+// (the D-cache's dirty lines are not in the SDRAM: the runtime has written the game's memory back by the time it starts it).
+static void ram_dump(const char *f)
+{
+    if (FILE *pf = fopen(f, "wb")) {
+        std::vector<uint8_t> ram(8u << 20);
+        for (uint32_t a = 0; a < (8u << 20); a += 4) { uint32_t w = rd_word((0x03800000u + a) >> 2); ram[a] = w >> 24; ram[a + 1] = w >> 16; ram[a + 2] = w >> 8; ram[a + 3] = w; }
+        fwrite(ram.data(), 1, ram.size(), pf); fclose(pf);
+    }
+}
 int main(int argc, char **argv)
 {
     Verilated::commandArgs(argc, argv);
@@ -632,7 +713,7 @@ int main(int argc, char **argv)
         printf("ROM: %zu bytes at bridge 0x%08x\n", slots[0].data.size(), slots[0].addr);
     }
     if (!read_file(argv[1], slots[prog].data)) return 2;
-    for (int k = 1; k < 8; k++) {
+    for (int k = 1; k < 12; k++) {
         char name[16]; snprintf(name, sizeof name, "SLOT%d", k);
         const char *f = getenv(name);
         if (!f) continue;
@@ -649,21 +730,30 @@ int main(int argc, char **argv)
         for (uint32_t i = 0; i < (1u << 22); i++) psm[d][c][i] = (uint16_t)(i * 2654435761u >> 13 ^ (0xC3A5u << c));   // (never written: not zeros)
     }
     for (int pass = 0; pass < 2 && !noload; pass++)
-        for (int k = 0; k < 8; k++) {
+        for (int k = 0; k < 12; k++) {
             const std::vector<uint8_t> &d = slots[k].data;
             if (d.empty() || ((k == 0 || k == prog) != (pass == (slots_first ? 1 : 0)))) continue;
             slots[k].size = (uint32_t)d.size();
             size_t len = (d.size() + 3) & ~(size_t)3, direct = 0;
-            if (!bridge_all && slots[k].addr < FILE_ROM_END) {
+            if (!bridge_all && !(getenv("BRIDGE_SLOT") && k == atoi(getenv("BRIDGE_SLOT"))) && slots[k].addr < FILE_ROM_END) {
                 direct = len < FILE_ROM_END - slots[k].addr ? len : FILE_ROM_END - slots[k].addr;
                 for (size_t i = 0; i < direct; i += 4) {
                     const uint32_t a = slots[k].addr + (uint32_t)i;
-                    if (a >= (56u << 20) && a < (64u << 20)) wr_word(a / 4, be32(d, i));   // (56 MiB to 64: the SDRAM's own write first)
                     place(a, be32(d, i));
                 }
             }
             if (direct < len) br_jobs.push_back({k, true, slots[k].addr + (uint32_t)direct, direct, len - direct});
         }
+    // Exercise the real bridge decoder at the ends of both ROM regions without
+    // sending the entire 64 MiB image through the simulated bus.
+    if (getenv("BRIDGE_ROM_PROBES") && slots[0].data.size() == (64u << 20)) {
+        const uint32_t offsets[] = {0, 0x00dffffc, 0x00e00000, 0x01dffffc, 0x01e00000, 0x02000000, 0x03000000, 0x03700000, 0x03fffffc};
+        for (uint32_t off : offsets) {
+            uint32_t a = slots[0].addr + off;
+            place(a, 0);
+            br_jobs.push_back({0, true, a, off, 4});
+        }
+    }
     const std::vector<uint8_t> &program = slots[prog].data;
     printf("program: %zu bytes at 0x40000000%s\n", program.size(), noload ? " (NOLOAD: not given)" : "");
     // PRELOAD=file@0xADDR[@0xMARK]: a file's big-endian words straight into SDRAM
@@ -698,8 +788,33 @@ int main(int argc, char **argv)
     // once, 200 sys cycles after the core's reset ends
     std::vector<std::pair<int, uint32_t>> ia_list;
     if (const char *e = getenv("INTERACT")) for (const char *q = e; *q; ) { int a = (int)strtol(q, (char **)&q, 0); if (*q == ':') q++; uint32_t v = (uint32_t)strtoul(q, (char **)&q, 0); ia_list.push_back({a, v}); if (*q == ',') q++; }
+    // INTERACT_AT=<frame>:<address>:<value>[,...]: a write of the settings' bus when that frame is over (frames, below)
+    struct IaAt { long frame; int addr; uint32_t val; };
+    std::vector<IaAt> ia_at;
+    std::deque<std::pair<int, uint32_t>> ia_q;
+    struct SlotAt { long frame; int slot; std::string file; };
+    std::vector<SlotAt> slot_at;
+    if (const char *e = getenv("SLOT_AT")) for (const char *q = e; *q; ) {
+        long f = strtol(q, (char **)&q, 0); if (*q == ':') q++;
+        int k = (int)strtol(q, (char **)&q, 0); if (*q == ':') q++;
+        const char *c = strchr(q, ','); std::string file = c ? std::string(q, c - q) : std::string(q);
+        q += file.size(); if (*q == ',') q++;
+        slot_at.push_back({f, k, file});
+    }
+    if (const char *e = getenv("INTERACT_AT")) for (const char *q = e; *q; ) {
+        long f = strtol(q, (char **)&q, 0); if (*q == ':') q++;
+        int a = (int)strtol(q, (char **)&q, 0); if (*q == ':') q++;
+        uint32_t v = (uint32_t)strtoul(q, (char **)&q, 0); ia_at.push_back({f, a, v}); if (*q == ',') q++;
+    }
     t->file_size = slots[0].size; t->br_complete = 0;
+    t->ss_save_t = 0; t->ss_load_t = 0;
     long br_done_at = -1;                           // the bridge's read completes then (sys cycles)
+    // POCKET_FS: the target commands the program gives a path to (GETFILE, OPENFILE) and the READ and WRITE of the file opened
+    const char *pocket_fs = getenv("POCKET_FS");
+    std::map<int, std::string> opened;              // slot -> the host file opened into it
+    t->br_result = 0; t->br_complete = 0;
+    auto path_at = [&](uint32_t a) { std::string p; for (uint32_t i = 0; i < 256; i++) { char c = (char)(rd_word(((a & 0x3FFFFFF) + i) >> 2) >> (24 - 8 * (i & 3))); if (!c) break; p += c; } return p; };
+    auto file_size_of = [&](const std::string &f) { struct stat st; return stat(f.c_str(), &st) == 0 ? (long)st.st_size : -1L; };
     t->reset = 1;
     t->wbm_cyc = 0; t->wbm_we = 0; t->wbm_adr = 0; t->wbm_dat_w = 0;
     bool quit = false;                              // the run is over: the Pocket reads the nonvolatile slots back
@@ -709,6 +824,7 @@ int main(int argc, char **argv)
     long sys = 0, frames = 0;
     static long rs_cnt[4][6]; static unsigned rs_type = 0;
     long max_sys = mcycles * 1000000;
+    auto cmd_done = [&](int result, uint32_t len) { t->br_result = result; t->br_complete = 0; br_done_at = sys + 200 + len * (double)TB_SYS_HZ / 40e6; };
     opts_load();
     time_t t0 = time(nullptr);
     int vid_phase = 0;                              // clk_vid: sys / 2.5 (25 MHz)
@@ -723,7 +839,9 @@ int main(int argc, char **argv)
             bool rise = (cpu_t / (2 * TB_CPU_M)) % 2 == 0;
             if (rise && cstat) cpu_stat_step(sys);
             if (rise && ctrace) cpu_trace_step();
+            if (rise && o_dump_pc && t->tr_retire && t->tr_pc == o_dump_pc) { ram_dump(getenv("RAMDUMP")); printf("[RAMDUMP_AT: the game CPU at %08x after %ld sys cycles]\n", t->tr_pc, sys); done = true; }
             if (rise && excstat) exc_stat_step();
+            if (rise && o_cmodel) con_step();
             t->clk_cpu = rise;
             if (cpu_t < now) t->eval();
         }
@@ -744,9 +862,13 @@ int main(int argc, char **argv)
         if (sys_edge) {
             t->clk_sys = 1;
             if (sys == 20) t->reset = 0;
-            t->file_size = slots[t->br_slot & 7].size;         // the core's table, by the slot the program selected
+            t->file_size = slots[t->br_slot < 12 ? t->br_slot : 7].size;         // the core's table, by the slot the program selected
             { const long k = (sys - 200) / 4; t->ia_wr = 0;                            // (the settings: one write each, from 200 cycles in)
-              if (sys >= 200 && (sys & 3) == 0 && k < (long)ia_list.size()) { t->ia_wr = 1; t->ia_address = (uint32_t)(ia_list[k].first >= 0x10000000 ? (ia_list[k].first - 0x10000100) >> 2 : ia_list[k].first) & 63u; t->ia_data = ia_list[k].second; } }
+              if (sys >= 200 && (sys & 3) == 0 && k < (long)ia_list.size()) { t->ia_wr = 1; t->ia_address = (uint32_t)(ia_list[k].first >= 0x10000000 ? (ia_list[k].first - 0x10000100) >> 2 : ia_list[k].first) & 63u; t->ia_data = ia_list[k].second; }
+              else if ((sys & 3) == 0 && k >= (long)ia_list.size() && !ia_q.empty()) {
+                  const auto w = ia_q.front(); ia_q.pop_front();
+                  t->ia_wr = 1; t->ia_address = (uint32_t)(w.first >= 0x10000000 ? (w.first - 0x10000100) >> 2 : w.first) & 63u; t->ia_data = w.second;
+              } }
             // the bridge: an access (as apf_wishbone_master hands it on: the address's
             // bits 26-2, bit 28 set), its ack awaited; the reset's end after the load
             if (sys >= load_at && !br_jobs.empty()) {
@@ -772,6 +894,32 @@ int main(int argc, char **argv)
                     t->host_reset_n = 1; t->host_loaded = !noload;
                 }
             }
+            // the save states: a load asked for once its copy through the bridge is done; the core's answer, and a state read out
+            if (ss_req == 3 && br_jobs.empty() && !t->wbm_cyc) { ss_req = 2; ss_req_sys = sys; t->ss_load_t = !t->ss_load_t; }
+            if (t->ss_done_t != ss_done_was) {
+                ss_done_was = t->ss_done_t;
+                printf("[state: the core answers the %s at field %ld: %s, %.1f ms after the request]\n", ss_req == 1 ? "save" : "load", frames,
+                       t->ss_err ? "FAILED" : "done", (sys - ss_req_sys) / TB_SYS_KHZ);
+                fflush(stdout);
+                if (o_ailog) fprintf(o_ailog, "M %s\n", ss_req == 1 ? "save" : "load");     // (state_compare.py --audio: where it was)
+                if (ss_req == 1 && !t->ss_err) {
+                    ss_out = getenv("SS_OUT") ? getenv("SS_OUT") : (outdir.empty() ? std::string(".") : outdir) + "/state.bin";
+                    const uint32_t n = ((uint32_t)t->br_length >> 20 & 0xFu) << 20;          // (what the core says it wrote: the Pocket reads that much)
+                    printf("[state: %u bytes of %u]\n", n, SS_BYTES);
+                    if (ss_bridge) {
+                        slots[7].back.assign(n, 0); slots[7].size = n;
+                        br_jobs.push_back({7, false, SS_BRIDGE_ADDR, 0, n});
+                        ss_req = 4;
+                    } else {
+                        std::vector<uint8_t> d(n);
+                        for (uint32_t i = 0; i < n; i += 4) { uint32_t v = rd_word((SS_SDRAM + i) / 4); d[i] = v >> 24; d[i + 1] = v >> 16; d[i + 2] = v >> 8; d[i + 3] = v; }
+                        ss_write(ss_out, d);
+                        ss_req = 0;
+                        if (getenv("SS_EXIT")) done = true;
+                    }
+                } else ss_req = 0;
+            }
+            if (ss_req == 4 && br_jobs.empty() && !t->wbm_cyc) { ss_write(ss_out, slots[7].back); ss_req = 0; if (getenv("SS_EXIT")) done = true; }
             // PAD="from-to:keys[/joy],...": controller 1's keys (hex, the Pocket's: 0010 A, 0020 B,
             // 8000 Start, 0001/2/4/8 the D-pad; KEY_TYPE in the top nibble: 30000000 a dock pad with
             // analog) held over those fields, and optionally its four stick bytes (hex: LX, LY, RX, RY from
@@ -860,10 +1008,12 @@ int main(int argc, char **argv)
             }
             // TEAR=1: a tear detector -- the displayed buffer's rows at the scan-out's latch, and, as the scan-out's reads pass each
             // row, whether it still has what it had (a row that changed between the latch and its being read is a mix of two frames
-            // on the screen). One line per scan frame: its base, the rows changed, the first, and when the first was
+            // on the screen). One line per scan frame: its base, the rows changed, the first, and when the first was. A 320-wide
+            // picture's 240 rows, or a woven frame's 480 rows of 640 pixels (n64_video's wv_f, taken a cycle after the latch, when
+            // it holds the frame's); another hi-res picture is not checked
             static const bool tear = getenv("TEAR") != nullptr;
             if (tear) {
-                static bool have; static uint32_t w0, rw = 160; static int rd, nrows = 240, torn, first = -1, lat_n; static long lat_sys, first_sys; static std::vector<uint32_t> h;
+                static bool have, pend; static uint32_t w0, rw = 160; static int rd, nrows = 240, torn, first = -1, lat_n; static long lat_sys, first_sys; static std::vector<uint32_t> h;
                 static uint32_t pv;
                 auto rowhash = [&](int r) { uint32_t x = 2166136261u; for (uint32_t i = 0; i < rw; i++) x = (x ^ rd_word(w0 + (uint32_t)r * rw + i)) * 16777619u; return x; };
                 auto finish = [&](void) {
@@ -876,7 +1026,11 @@ int main(int argc, char **argv)
                 static int pl2;
                 if (latp && !pl2) {
                     finish();
-                    have = t->fb_on && t->fb_width < 512; w0 = (t->fb_base & 0x3FFFFFFu) >> 2; rw = 160; nrows = 240; rd = 0; torn = 0; first = -1; lat_sys = sys; lat_n++;
+                    have = false; pend = true; w0 = (t->fb_base & 0x3FFFFFFu) >> 2; rd = 0; torn = 0; first = -1; lat_sys = sys; lat_n++;
+                } else if (pend) {
+                    pend = false;
+                    const bool wv = t->rootp->soc_sim_top__DOT__soc__DOT__video__DOT__wv_f;
+                    have = t->fb_on && (t->fb_width < 512 || wv); rw = wv ? 320 : 160; nrows = wv ? 480 : 240;
                     if (have) { h.assign(nrows, 0); for (int r = 0; r < nrows; r++) h[r] = rowhash(r); }
                 }
                 pl2 = latp;
@@ -907,7 +1061,7 @@ int main(int argc, char **argv)
                 else { putchar(t->uart_byte); if (t->uart_byte == '\n') fflush(stdout); }
             }
             if (t->file_size_wr) {
-                slots[t->br_slot & 7].size = t->file_size_new;
+                slots[t->br_slot < 12 ? t->br_slot : 7].size = t->file_size_new;
                 printf("[bridge: slot %u's file size set to %u]\n", t->br_slot, t->file_size_new);
             }
             if (t->audio_wr) {
@@ -959,9 +1113,62 @@ int main(int argc, char **argv)
                     for (uint32_t i = 0; i < len; i += 4)
                         wr_word(((a & 0x3FFFFFF) >> 2) + i / 4, (uint32_t)img[off + i] << 24 | img[off + i + 1] << 16 |
                                 img[off + i + 2] << 8 | (uint32_t)img[off + i + 3]);
+                else if (opened.count(t->br_slot)) {
+                    std::vector<uint8_t> d; { FILE *i = fopen(opened[t->br_slot].c_str(), "rb"); if (i) { uint8_t b[65536]; size_t n; while ((n = fread(b, 1, sizeof b, i)) > 0) d.insert(d.end(), b, b + n); fclose(i); } }
+                    for (uint32_t i = 0; i < len; i += 4) {
+                        uint32_t v = 0;
+                        for (uint32_t b = 0; b < 4; b++) v = v << 8 | (off + i + b < d.size() ? d[off + i + b] : 0u);
+                        wr_word(((a & 0x3FFFFFF) + i) >> 2, v);
+                    }
+                    printf("[pocket: READ slot %u %s: %u bytes at %u]\n", t->br_slot, opened[t->br_slot].c_str(), len, off); fflush(stdout);
+                }
                 else printf("[bridge: read slot %u off %u len %u -> %08x not modelled]\n", t->br_slot, off, len, a);
-                t->br_complete = 0;
+                t->br_result = 0; t->br_complete = 0;
                 br_done_at = sys + 200 + len * (double)TB_SYS_HZ / 40e6;
+            }
+            if (pocket_fs && t->br_req_getfile) {
+                const int k = t->br_slot;
+                const char *e = k == 0 ? getenv("SLOT0_PATH") : k == 8 ? getenv("SLOT8_PATH") : getenv("SLOT9_PATH");
+                std::string path = e ? e : "", f = k == 8 ? (getenv("SLOT8") ? getenv("SLOT8") : "") : (getenv("SLOT9") ? getenv("SLOT9") : "");
+                if (k == 0 && path.empty() && getenv("ROM")) path = std::string("/Assets/n64/common/") + (strrchr(getenv("ROM"), '/') ? strrchr(getenv("ROM"), '/') + 1 : getenv("ROM"));   // (the game's slot: the ROM= file's name)
+                if (path.empty() && !f.empty()) path = "/Assets/gbc/common/" + f.substr(f.rfind('/') + 1);
+                if (path.empty() && !slot_at.empty()) for (const auto &w : slot_at) if (w.slot == k) path = "/Assets/gbc/common/" + w.file.substr(w.file.rfind('/') + 1);
+                for (uint32_t i = 0; i < 256; i += 4) {
+                    uint32_t v = 0;
+                    for (int b = 0; b < 4; b++) { const uint32_t j = i + (uint32_t)b; v = v << 8 | (j < path.size() && j < 255 ? (uint8_t)path[j] : 0u); }
+                    wr_word(((t->br_addr & 0x3FFFFFF) + i) >> 2, v);
+                }
+                printf("[pocket: GETFILE slot %d -> %s]\n", k, path.c_str()); fflush(stdout);
+                cmd_done(path.empty() ? 3 : 0, 0);
+            }
+            if (pocket_fs && t->br_req_openfile) {
+                const int k = t->br_slot;
+                const std::string path = path_at(t->br_addr);
+                const uint32_t flags = rd_word(((t->br_addr & 0x3FFFFFF) + 0x100) >> 2), size = rd_word(((t->br_addr & 0x3FFFFFF) + 0x104) >> 2);
+                const std::string f = std::string(pocket_fs) + path;
+                int r = 3;
+                long fs = file_size_of(f);
+                if (fs >= 0) { r = 0; if ((flags & 2) && (uint32_t)fs != size && !getenv("POCKET_NO_TRUNC")) { if (truncate(f.c_str(), size) == 0) fs = (long)size; } }       // (bit 1: the file's size is set)
+                else if (flags & 1) {
+                    std::string d = f.substr(0, f.rfind('/'));
+                    if (system(("mkdir -p '" + d + "'").c_str()) == 0) { std::vector<uint8_t> z((flags & 2) ? size : 0, 0); if (FILE *o = fopen(f.c_str(), "wb")) { fwrite(z.data(), 1, z.size(), o); fclose(o); r = 1; fs = (long)z.size(); } }
+                }
+                // the Pocket's framework checks a file open in a slot against the slot's size_maximum (a bigger one: "File id [k] too large", and a later reset or Load Game fails)
+                if (r <= 1 && slots[k].maxsize && (uint32_t)fs > slots[k].maxsize) { printf("[pocket: ERROR File id [%d] too large: %ld bytes, size_maximum %u]\n", k, fs, slots[k].maxsize); fflush(stdout); }
+                if (r <= 1) { opened[k] = f; slots[k].size = (uint32_t)fs; }
+                printf("[pocket: OPENFILE slot %d %s flags %u -> %d, %ld bytes]\n", k, path.c_str(), flags, r, r <= 1 ? fs : -1L); fflush(stdout);
+                cmd_done(r, 0);
+            }
+            if (pocket_fs && t->br_req_write && opened.count(t->br_slot)) {
+                const std::string &f = opened[t->br_slot];
+                uint32_t off = t->br_offset, len = t->br_length, a = t->br_addr;
+                std::vector<uint8_t> d; { FILE *i = fopen(f.c_str(), "rb"); if (i) { uint8_t b[65536]; size_t n; while ((n = fread(b, 1, sizeof b, i)) > 0) d.insert(d.end(), b, b + n); fclose(i); } }
+                if (d.size() < off + len) d.resize(off + len, 0);
+                for (uint32_t i = 0; i < len; i++) d[off + i] = (uint8_t)(rd_word(((a & 0x3FFFFFF) + i) >> 2) >> (24 - 8 * (i & 3)));
+                if (FILE *o = fopen(f.c_str(), "wb")) { fwrite(d.data(), 1, d.size(), o); fclose(o); }
+                slots[t->br_slot].size = (uint32_t)d.size();
+                printf("[pocket: WRITE slot %d %s: %u bytes at %u]\n", t->br_slot, f.c_str(), len, off); fflush(stdout);
+                cmd_done(0, len);
             }
             if (br_done_at >= 0 && sys >= br_done_at) { t->br_complete = 1; br_done_at = -1; }
             // AIDUMP=<file>: the buffers the game gives the AI (n64rt_rsp.c's marks, a port
@@ -1090,6 +1297,34 @@ int main(int argc, char **argv)
                            (t->vi_dbg0 >> 28) & 1 ? "PAL" : "NTSC", (t->vi_dbg0 >> 27) & 1 ? ((t->vi_dbg0 >> 26) & 1 ? "625" : "525") : "-");
                 if (!outdir.empty() && frames % every == 0) dump_frame(outdir, frames);
                 frames++;
+                for (const auto &w : ia_at) if (w.frame == frames) { ia_q.push_back({w.addr, w.val}); printf("[interact: 0x%08x <- 0x%x at field %ld, sys %ld]\n", w.addr, w.val, frames, sys); fflush(stdout); }
+                for (const auto &w : slot_at) if (w.frame == frames) {
+                    Slot &sl = slots[w.slot];
+                    if (!sl.there || !read_file(w.file.c_str(), sl.data)) { printf("[slot %d: cannot load %s]\n", w.slot, w.file.c_str()); continue; }
+                    sl.size = (uint32_t)sl.data.size();
+                    br_jobs.push_back({w.slot, true, sl.addr, 0, (sl.data.size() + 3) & ~(size_t)3});
+                    printf("[slot %d: %s, %u bytes loaded at field %ld]\n", w.slot, w.file.c_str(), sl.size, frames); fflush(stdout);
+                }
+                // SS_SAVE / SS_LOAD (the header): the Pocket's request, at its field -- a load once the state is in
+                {
+                    if (frames == o_ss_save) {
+                        printf("[state: the Pocket asks for a save state at field %ld, sys %ld]\n", frames, sys); fflush(stdout);
+                        ss_req = 1; ss_req_sys = sys; t->ss_save_t = !t->ss_save_t;
+                    }
+                    if (frames == o_ss_load_at && getenv("SS_LOAD")) {
+                        std::vector<uint8_t> d;
+                        if (!read_file(getenv("SS_LOAD"), d) || d.size() > SS_BYTES || d.empty()) { printf("[state: %s is no state]\n", getenv("SS_LOAD")); return 2; }
+                        printf("[state: the Pocket copies a state in at field %ld, sys %ld]\n", frames, sys); fflush(stdout);
+                        if (ss_bridge) {
+                            slots[7].data = d; slots[7].size = (uint32_t)d.size();
+                            br_jobs.push_back({7, true, SS_BRIDGE_ADDR, 0, d.size()});
+                            ss_req = 3;             // (the load is asked for when the bridge is done)
+                        } else {
+                            for (size_t i = 0; i < d.size(); i += 4) wr_word((SS_SDRAM + (uint32_t)i) / 4, be32(d, i));
+                            ss_req = 2; ss_req_sys = sys; t->ss_load_t = !t->ss_load_t;
+                        }
+                    }
+                }
                 // CKPT=<dir>,<n>: every n fields a copy of the run is left waiting (a process forked from it, asleep). A file
                 // <dir>/go_<field> starts a run from that copy, as many times as wanted: its lines are NAME=value -- LOG (its
                 // output), OUT and EVERY (-o, -e), MCYCLES (how many more million cycles), and any of the options read again
@@ -1160,9 +1395,9 @@ int main(int argc, char **argv)
             g_win++; if (t->geom_msg != 0xB0000040u) g_busy++;
             long ev = getenv("EVERY") ? atol(getenv("EVERY")) : 0;
             if (ev && sys % ev == 0) {
-                printf("[%ld M cycles, %lds] frame %ld cpu pc %08x geom pc %08x hb %08x audio pc %08x st %08x words %ld mrdp syncs %u geom busy %.1f%%\n",
+                printf("[%ld M cycles, %lds] frame %ld cpu pc %08x geom pc %08x hb %08x audio pc %08x st %08x words %ld rdp syncs %u geom busy %.1f%%\n",
                        sys / 1000000, (long)(time(nullptr) - t0), frames, t->cpu_pc, t->geom_pc, t->geom_msg,
-                       t->audio_pc, t->audio_state, audio_words, t->mrdp_sync, g_win ? 100.0 * g_busy / g_win : 0.0);
+                       t->audio_pc, t->audio_state, audio_words, t->rdp_sync, g_win ? 100.0 * g_busy / g_win : 0.0);
                 g_busy = g_win = 0;
                 fflush(stdout);
             }
@@ -1175,6 +1410,17 @@ int main(int argc, char **argv)
             if (gpcprof && sys >= pcprof_from && (sys & 255) == 0) {
                 if (t->geom_msg == 0xB0000040u) gpc_idle++; else gpc_hist[t->geom_pc]++;
             }
+            if (getenv("TBLINETRACE") && (t->diag_line & 0x80000000u)) {
+                static unsigned lastline=~0u;
+                unsigned line=(t->diag_line >> 4) & 1023u;
+                if (line!=lastline) { lastline=line; printf("[line %ld %u diag=%08x flow=%08x]\n",sys,line,t->diag_line,t->diag_flow); }
+            }
+            if (getenv("TBVIDTRACE") && (t->diag_vid_flags & 0x80)) {
+                static long nv=0;
+                unsigned f=t->diag_vid_flags;
+                if (((f & 0x30)==0x30 || (f & 8)) && nv++ < 20000)
+                    printf("[vid %ld f=%02x addr=%06x data=%08x tag=%02x]\n",sys,f,t->diag_vid_addr,t->diag_vid_data,t->diag_vid_tag);
+            }
             // MEMSTAT=1: the SDRAM's use -- the words each port had, the rows
             // opened (and of them, those in a bank nothing had used for 8
             // cycles: a row another request could have had opened behind the
@@ -1184,8 +1430,9 @@ int main(int argc, char **argv)
             // scratch register: rsp_replay's runs).
             static const bool mstat = getenv("MEMSTAT") != nullptr;
             if (mstat) {
-                static long mp[6], mact, mact_idle, mwords, mwait, mrow, mturn, mrdp, mrsp, mn, last_use[4], last_dir = -1, mswitch;
-                static bool marks;
+                static long mp[6], mact, mact_idle, mwords, mwait, mrow, mturn, rdp, mrsp, mn, last_use[4], last_dir = -1, mswitch;
+                static bool marks; static long hidden[6], saves[6];
+                for (int i=0;i<6;i++) { if (t->mem_hidden & (1u<<i)) hidden[i]++; if (t->mem_save & (1u<<i)) saves[i]++; }
                 unsigned m = t->mem_stat;
                 unsigned c = (m >> 6) & 7, ba = (m >> 9) & 3;
                 bool mark0 = t->x_ack && t->x_we && t->x_addr == 0xF0000504u && (t->x_wdata >> 24) == 0xA5u;
@@ -1197,17 +1444,18 @@ int main(int argc, char **argv)
                 if (c == 5 || c == 4) { mwords++; last_use[ba] = sys; if (last_dir >= 0 && last_dir != (long)c) mswitch++; last_dir = c; }
                 if (m & 0x2000) mwait++;
                 if ((m & 0x1000) && !(m & 0x800)) { if (c == 7 && t->mem_hit) mturn++; else mrow++; }
-                if (m & 0x4000) mrdp++;
+                if (m & 0x4000) rdp++;
                 if (m & 0x8000) mrsp++;
                 mn++;
                 if (out) {
                     printf("[memstat %.1f ms: words scan-out %ld, CPU %ld, RDP %ld, RSP %ld, bridge %ld, command fetch %ld; %ld rows opened (%ld in an idle bank); "
                            "a word moved %.0f %% of the cycles, the controller on a row %.0f %%, on the bus's turn %.0f %% (%ld turns), a port asking %.0f %%; "
                            "RDP at work %.1f ms, RSP running %.1f ms]\n", mn / TB_SYS_KHZ, mp[0], mp[1], mp[2], mp[3], mp[4], mp[5],
-                           mact, mact_idle, 100.0 * mwords / mn, 100.0 * mrow / mn, 100.0 * mturn / mn, mswitch, 100.0 * mwait / mn, mrdp / TB_SYS_KHZ, mrsp / TB_SYS_KHZ);
+                           mact, mact_idle, 100.0 * mwords / mn, 100.0 * mrow / mn, 100.0 * mturn / mn, mswitch, 100.0 * mwait / mn, rdp / TB_SYS_KHZ, mrsp / TB_SYS_KHZ);
+                    printf("[memdetail hidden scan %ld cpu %ld rdp %ld rsp %ld bridge %ld dpc %ld; save scan %ld cpu %ld rdp %ld rsp %ld bridge %ld dpc %ld]\n", hidden[0], hidden[1], hidden[2], hidden[3], hidden[4], hidden[5], saves[0], saves[1], saves[2], saves[3], saves[4], saves[5]);
                     fflush(stdout);
                 }
-                if (out || mark0) { for (int i = 0; i < 6; i++) mp[i] = 0; mact = mact_idle = mwords = mwait = mrow = mturn = mrdp = mrsp = mn = mswitch = 0; }
+                if (out || mark0) { for (int i = 0; i < 6; i++) { hidden[i] = 0; saves[i] = 0; } for (int i = 0; i < 6; i++) mp[i] = 0; mact = mact_idle = mwords = mwait = mrow = mturn = rdp = mrsp = mn = mswitch = 0; }
             }
             // CPUSTAT=1 [CPUSTAT_IDLE=lo,hi]: where the game CPU's cycles go, a
             // line a second or between a program's marks (as MEMSTAT's): the
@@ -1226,13 +1474,13 @@ int main(int argc, char **argv)
                 static long rsp_run, rdp_busy, cpu_idle, n_cyc, f_last = -1; static uint32_t sync_last;
                 n_cyc++;
                 if (t->rsp_stat & 1) rsp_run++;
-                if (!t->rootp->soc_sim_top__DOT__soc__DOT__mrdp_idle) rdp_busy++;
+                if (!t->rootp->soc_sim_top__DOT__soc__DOT__rdp_idle) rdp_busy++;
                 if (o_rcp_ihi && t->cpu_pc >= o_rcp_ilo && t->cpu_pc < o_rcp_ihi) cpu_idle++;
                 if (frames != f_last && frames % o_rcpstat == 0) {
                     if (f_last >= 0)
                         printf("[rcpstat field %ld: %.2f ms; RSP running %.2f ms, RDP busy %.2f ms, %u full syncs, CPU busy %.2f ms]\n", frames, n_cyc / TB_SYS_KHZ,
-                               rsp_run / TB_SYS_KHZ, rdp_busy / TB_SYS_KHZ, (unsigned)(t->mrdp_sync - sync_last), (n_cyc - cpu_idle) / TB_SYS_KHZ);
-                    rsp_run = rdp_busy = cpu_idle = n_cyc = 0; sync_last = t->mrdp_sync;
+                               rsp_run / TB_SYS_KHZ, rdp_busy / TB_SYS_KHZ, (unsigned)(t->rdp_sync - sync_last), (n_cyc - cpu_idle) / TB_SYS_KHZ);
+                    rsp_run = rdp_busy = cpu_idle = n_cyc = 0; sync_last = t->rdp_sync;
                 }
                 f_last = frames;
             }
@@ -1289,11 +1537,21 @@ int main(int argc, char **argv)
         }
     }
     // RAMDUMP=<file>: the game's 8 MiB of RDRAM (SDRAM 0x4380_0000) as the run ends, the N64's bytes
-    if (const char *f = getenv("RAMDUMP")) {
+    if (const char *f = getenv("RAMDUMP")) if (!o_dump_pc) ram_dump(f);
+    // SHDUMP=<file>: the RDP's shadow plane (docs/video_options.md; SDRAM 0x0320_0000, 2 MiB) as the run ends, its words as they are
+    if (const char *f = getenv("SHDUMP")) {
         if (FILE *pf = fopen(f, "wb")) {
-            std::vector<uint8_t> ram(8u << 20);
-            for (uint32_t a = 0; a < (8u << 20); a += 4) { uint32_t w = rd_word((0x03800000u + a) >> 2); ram[a] = w >> 24; ram[a + 1] = w >> 16; ram[a + 2] = w >> 8; ram[a + 3] = w; }
-            fwrite(ram.data(), 1, ram.size(), pf); fclose(pf);
+            std::vector<uint8_t> pl(2u << 20);
+            for (uint32_t a = 0; a < (2u << 20); a += 4) { uint32_t w = rd_word((0x03200000u + a) >> 2); pl[a] = w >> 24; pl[a + 1] = w >> 16; pl[a + 2] = w >> 8; pl[a + 3] = w; }
+            fwrite(pl.data(), 1, pl.size(), pf); fclose(pf);
+        }
+    }
+    // SHDUMP=<file>: the RDP's shadow plane (docs/video_options.md; SDRAM 0x0320_0000, 2 MiB) as the run ends, its words as they are
+    if (const char *f = getenv("SHDUMP")) {
+        if (FILE *pf = fopen(f, "wb")) {
+            std::vector<uint8_t> pl(2u << 20);
+            for (uint32_t a = 0; a < (2u << 20); a += 4) { uint32_t w = rd_word((0x03200000u + a) >> 2); pl[a] = w >> 24; pl[a + 1] = w >> 16; pl[a + 2] = w >> 8; pl[a + 3] = w; }
+            fwrite(pl.data(), 1, pl.size(), pf); fclose(pf);
         }
     }
     if (const char *f = getenv("GPCPROF")) {
@@ -1307,6 +1565,7 @@ int main(int argc, char **argv)
     fflush(stdout);
     printf("\n%ld sys cycles, %ld frames, %ld SDRAM protocol errors; cpu pc %08x cause %08x epc %08x\n",
            sys, frames, errors, t->cpu_pc, t->cpu_cause, t->cpu_epc);
+    printf("VI diagnostic: %08x\n", t->diag_vi);
     printf("PSRAM: %ld asynchronous accesses, %ld register writes%s%s\n", ps.n_async, ps.n_cfg, t->ps_ready ? "" : "; NOT set up",
            ps.n_burst ? "; bursts too (there should be none)" : "");
     if (const char *so = getenv("SLOTS_OUT"))
@@ -1317,6 +1576,7 @@ int main(int argc, char **argv)
         }
     if (verify_on && !noload) bad += verify("at the end", true);
     if (bad) errors += bad;
+    if (o_cmodel) con_end();
     if (const char *d = getenv("DUMP")) {               // DUMP=addr,len: SDRAM words out (hex)
         uint32_t a = strtoul(d, 0, 0), n = strchr(d, ',') ? strtoul(strchr(d, ',') + 1, 0, 0) : 16;
         for (uint32_t i = 0; i < n; i++) printf("%08x: %08x\n", a + 4 * i, rd_word(((a & 0x3FFFFFF) >> 2) + i));

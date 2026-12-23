@@ -17,6 +17,66 @@
         "aspect_h": 3,
         "rotation": 0,
         "mirror": 0
+      },
+      {
+        "width": 640,
+        "height": 240,
+        "aspect_w": 10,
+        "aspect_h": 9,
+        "dock_aspect_w": 16,
+        "dock_aspect_h": 9,
+        "rotation": 0,
+        "mirror": 0
+      },
+      {
+        "width": 640,
+        "height": 224,
+        "aspect_w": 10,
+        "aspect_h": 9,
+        "dock_aspect_w": 16,
+        "dock_aspect_h": 9,
+        "rotation": 0,
+        "mirror": 0
+      },
+      {
+        "width": 640,
+        "height": 216,
+        "aspect_w": 10,
+        "aspect_h": 9,
+        "dock_aspect_w": 16,
+        "dock_aspect_h": 9,
+        "rotation": 0,
+        "mirror": 0
+      },
+      {
+        "width": 520,
+        "height": 234,
+        "aspect_w": 10,
+        "aspect_h": 9,
+        "dock_aspect_w": 4,
+        "dock_aspect_h": 3,
+        "rotation": 0,
+        "mirror": 0
+      },
+      {
+        "width": 480,
+        "height": 216,
+        "aspect_w": 10,
+        "aspect_h": 9,
+        "dock_aspect_w": 4,
+        "dock_aspect_h": 3,
+        "rotation": 0,
+        "mirror": 0
+      },
+      {
+        "width": 588,
+        "height": 240,
+        "aspect_w": 10,
+        "aspect_h": 9,
+        "dock_aspect_w": 11,
+        "dock_aspect_h": 9,
+        "rotation": 0,
+        "mirror": 0
       }
     ]
   }

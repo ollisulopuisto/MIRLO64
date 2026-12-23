@@ -51,7 +51,8 @@ The picture is the VI's, by the game's own registers:
 
 Outside the window the frame is black. The pixel and the row are the nearest ones, not interpolated; the VI's filters
 (anti-alias, divot, dither filter, gamma) work on the frame buffer's own pixels before the scale, as the VI's do. So
-one path shows every size: a 320-wide buffer with a scale of 0.5 (each pixel two clocks), a wider one with its own
+one path shows every size (the core's "Video settings" setting, [video_options.md](video_options.md), can bypass the filters; nothing in
+the scan-out interpolates): a 320-wide buffer with a scale of 0.5 (each pixel two clocks), a wider one with its own
 scale, and a 640-wide one with a scale of 1.
 
 Three cases are not the plain rule:
@@ -61,6 +62,11 @@ Three cases are not the plain rule:
 - **A window taller than the field** from its first line (some PAL modes stretch a 240-row buffer over more lines than
   the frame has) is fitted to what is left of the field, not cut: it has fewer lines and a proportionally larger step
   through the rows, so its first and last lines show the same rows as the VI's (`lang/n64rt/n64rt_vifit.h`).
+
+A **32-bit picture** (`VI_STATUS` type 3, RGBA8888) is read a word a pixel: `VI_WIDTH` is still its pitch in pixels,
+and a row reads twice the words of a 16-bit one (a 320-wide picture what a 640-wide 16-bit one does). Its pixels are
+shown at five bits a channel, the coverage the VI's filters use taken from the alpha byte's top three bits
+([cimg32.md](cimg32.md)). The runtime gives the scan-out the type with the width (`VIDEO_FRAMEBUFFER.WIDTH` bit 17).
 
 The runtime works the window, the scales and the words to read for a row out of the VI's registers
 (`lang/n64rt/n64rt_io.c`, `vi_width_gamma`) and writes them to `VIDEO_FRAMEBUFFER`.
@@ -79,7 +85,10 @@ lines, in the scaler mode 1. On a television the two fields make that picture; t
   1280 with 1.0 (a pitch of two rows). The frame's line 2 *j* + *p* is the field *p*'s line *j* as the VI shows it: the
   row `VI_Y_SCALE`'s step reaches at the field's line *j*, one row on for the second field -- with 2.0, the picture's rows
   in order. The window is the field's, twice its lines; the crop setting too. A serrated picture of another kind (a
-  240-row buffer, another pitch) is not a pair of fields and is sent as any picture is.
+  240-row buffer, another pitch) is not a pair of fields and is sent as any picture is: a field at a time, from the
+  origin the game wrote for that field. A pitch of two rows of 512 pixels (`VI_WIDTH` 1024), the second field's origin a
+  row on, so shows each field its own rows, as on the console: a game that renders the rows of the field that is not
+  on show while the other is has no half-drawn rows on the screen.
 - **The field** is still the VI's: `VI_CURRENT`'s bit 0 alternates every field while SERRATE is set, and the game's
   handler writes each field's origin as on the console; the frame is sent every field, so a picture that changes from one
   field to the next shows each change.
@@ -96,13 +105,17 @@ The bandwidth is a hi-res picture's twice: 153,600 words a frame, 14.7 % of the 
 
 "Crop Vertical" (none, 8 or 12 lines) blanks that many lines at the top and at the bottom of the picture, and "Crop
 Right" (none or 1 column) its last column, a column being a pixel of a 320-wide picture. They are relative to the
-picture's window; the frame and its timing do not change.
+picture's window; Original keeps the same frame and timing.
+
+"Screen Size" (fork) cuts this stream to the rectangle of a scaler preset and announces the preset: no frame store, no
+resampling. See [display-modes.md](display-modes.md).
 
 ## Tests
 
 `sim/vi_filter/regress.sh` builds the scan-out alone against a model of it (`tb_vi.cpp`) and checks the pads pixel for
 pixel: the filters, pitches and scales other than 320, windows, the crop settings, serrated pictures (the woven frame's
-rows and timing, the slot words), PAL and a change of TV system between fields. `sim/vi_filter/vifit_test.c` checks the
+rows and timing, the slot words), PAL, a change of TV system between fields, and 32-bit pictures. `lang/mips/test/vi32_test.c`
+shows a 32-bit picture on the SoC, and `sim/vi_filter/vi32_check.py` checks the frame off the pads. `sim/vi_filter/vifit_test.c` checks the
 fitted window's arithmetic. `lang/n64rt/test/il_test.c` is a game that drives a serrated picture as libultra does: on the
 SoC in `sim/mips_soc` (`VGA=1 VGAT=1`: each frame off the pads, and the slot each line's end says) or on a Pocket, where `ROWCODE` puts each
 row's number in it as a bar code to read off a capture, and `FLASH` turns between two pictures, for catching a tear.

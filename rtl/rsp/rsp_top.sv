@@ -75,6 +75,7 @@ module rsp_top #(
     output logic [31:0] dx_data,
 
     output logic        halted,
+    output logic        task_aud,           // the task in DMEM 0xFC0 is an audio task (OSTask.type 2): its microcode reads what the PI has just copied
     output logic        unimpl,             // an instruction the vector unit does not implement ran
 
     // (simulation) the instructions as they leave E, the register writes
@@ -86,6 +87,7 @@ module rsp_top #(
     output logic        tr_we,
     output logic [4:0]  tr_wr,
     output logic [31:0] tr_val,
+    output logic        tr_mw,              // E waits for DMEM's port, which the DMA has
     output logic [3:0]  tr_v,               // vector-unit instructions whose effects are all in with this cycle
     output logic        tr_vp               // ... the registers' only: the accumulator and flags are a later one's already
 );
@@ -102,25 +104,28 @@ logic [31:0] m_rdata;
 logic [127:0] m_rdata16;
 logic        c_valid, c_done;
 logic [31:0] c_ins, c_a, c_b, c_res, c_lins;
-logic        c_lv;
-logic [4:0]  c_ra_n, c_rb_n, c_rb;
-logic        dm_valid, dm_we;       logic [11:0] dm_addr; logic [31:0] dm_wdata;   // the DMA's (whole words): see the DMEM
+logic        c_pr;
+logic [4:0]  c_ra_n, c_rb_n, c_rd_n, c_rd;
+logic [31:0] v_res_l;
+logic        dm_valid /* verilator public_flat_rd */, dm_we;       logic [11:0] dm_addr; logic [31:0] dm_wdata;   // the DMA's (whole words): see the DMEM
+logic        tr_e_mem;
 
 rsp_su #(.LPAIR(LANES == 8)) su (.clk, .rst, .run(su_run), .pc_load, .pc_in(h_wdata[11:0]), .pc_next, .brk(su_brk), .idle(su_idle),
     .i_addr, .i_data, .i_data2, .i2_ok,
     .m_valid(sm_valid), .m_we(sm_we), .m_addr(sm_addr), .m_n(sm_n), .m_wdata(sm_wdata), .m_rdata, .m_stall(dm_valid),
-    .c_valid, .c_ins, .c_a, .c_b, .c_lv, .c_lins, .c_done, .c_res, .c_ra_n, .c_rb_n, .c_rb,
-    .tr_e, .tr_e_pc, .tr_e2, .tr_e_we, .tr_e_wr, .tr_we, .tr_wr, .tr_val);
+    .c_valid, .c_ins, .c_a, .c_b, .c_pr, .c_lins, .c_done, .c_res, .c_res_l(v_res_l), .c_ra_n, .c_rb_n, .c_rd_n, .c_rd,
+    .tr_e, .tr_e_pc, .tr_e2, .tr_e_mem, .tr_e_we, .tr_e_wr, .tr_we, .tr_wr, .tr_val);
 
 // (what is not a computation -- COP0, a vector load, store or move -- is never a pair's computation: E's own instruction,
-// c_lins, which c_ins only adds a select to)
+// c_lins, which c_ins only adds a select to; c_pr: a pair, its computation on c_ins)
 wire         is_cop0 = c_lins[31:26] == 6'h10;
+wire         l_vu    = c_lins[31:26] == 6'h32 || c_lins[31:26] == 6'h3A || (c_lins[31:26] == 6'h12 && !c_lins[25]);   // the vector unit's
 logic        v_done;
 logic [31:0] v_res;
 logic [9:0]  rom_addr;
 logic [15:0] rom_q;
-rsp_vu #(.LANES(LANES), .MULW(MULW)) vu (.clk, .rst, .valid(c_valid && !is_cop0), .ins(c_ins), .a(c_a), .b(c_b),
-    .l_valid(c_valid && c_lv), .l_ins(c_lins), .ra_n(c_ra_n), .rb_n(c_rb_n), .rb(c_rb), .done(v_done), .res(v_res),
+rsp_vu #(.LANES(LANES), .MULW(MULW)) vu (.clk, .rst, .valid(c_valid && (c_pr || !is_cop0)), .ins(c_ins), .a(c_a), .b(c_b),
+    .l_valid(c_valid && c_pr && l_vu), .l_ins(c_lins), .ra_n(c_ra_n), .rb_n(c_rb_n), .rd_n(c_rd_n), .rd(c_rd), .done(v_done), .res(v_res), .res_l(v_res_l),
     .m_valid(vm_valid), .m_we(vm_we), .m_addr(vm_addr), .m_be(vm_be), .m_wdata(vm_wdata), .m_rot(vm_rot), .m_rdata(m_rdata16), .m_stall(dm_valid),
     .rom_addr, .rom_q, .unimpl, .commit(tr_v), .commit_part(tr_vp));
 
@@ -171,13 +176,16 @@ wire  [31:0] s_rw = {sm_wdata, sm_wdata} >> {sa[1:0], 3'b000};
 logic [15:0] s_be;
 always_comb
     for (int b = 0; b < 16; b++) s_be[b] = 4'(4'(b) - sa) <= {2'd0, sm_n};
+// (the DMA's word and the scalar unit's both go to all four banks: chosen as a word, then against the vector unit's 16 bytes)
+wire  [31:0] w_wd = dm_valid ? dm_wdata : s_rw;
 always_comb begin
     if (dm_valid)    begin x_valid = 1'b1; x_we = dm_we; x_addr = dm_addr; x_be16 = 16'h000F << {dm_addr[3:2], 2'b00};
-                           x_wd = {4{dm_wdata}}; x_rot_n = dm_addr[3:0]; end
+                           x_rot_n = dm_addr[3:0]; end
     else if (vu_own) begin x_valid = vm_valid; x_we = vm_we; x_addr = vm_addr; x_be16 = vm_be;
-                           x_wd = vm_wdata; x_rot_n = vm_rot; end
+                           x_rot_n = vm_rot; end
     else             begin x_valid = sm_valid; x_we = sm_we; x_addr = sm_addr; x_be16 = s_be;
-                           x_wd = {4{s_rw}}; x_rot_n = sa; end
+                           x_rot_n = sa; end
+    x_wd = (dm_valid || !vu_own) ? {4{w_wd}} : vm_wdata;
 end
 // (x_be16 is in address order, bit b the byte at address mod 16 = b; bank k
 // takes x_addr's row, or the next one for the words before x_addr's in its line)
@@ -191,14 +199,23 @@ logic [3:0]  x_rot;
 rsp_dpram dmem (.clk, .a_row(x_row), .a_we((x_valid && x_we) ? x_be16 : 16'd0), .a_dat_w(x_wd), .a_dat_r(q16),
     .b_adr(dx_addr), .b_dat_r(dx_data));
 always_ff @(posedge clk) x_rot <= x_rot_n;
-// byte m of the result is byte (m + x_rot) mod 16 of the line: by words, then bytes
-logic [127:0] q_w, x_rd;
+// byte m of the result is byte (m + x_rot) mod 16 of the line: by 1, 2, 4, 8 bytes (four stages of two, as the vector unit's store: fewer LUTs than two of four)
+logic [127:0] q_w, q_x, q_y;
+(* keep *) logic [127:0] x_rd;
 always_comb begin
-    for (int m = 0; m < 16; m++) q_w[127 - 8 * m -: 8] = q16[127 - 8 * ((m + 4 * int'(x_rot[3:2])) & 15) -: 8];
-    for (int m = 0; m < 16; m++) x_rd[127 - 8 * m -: 8] = q_w[127 - 8 * ((m + int'(x_rot[1:0])) & 15) -: 8];
+    for (int m = 0; m < 16; m++) q_w[127 - 8 * m -: 8] = x_rot[0] ? q16[127 - 8 * ((m + 1) & 15) -: 8] : q16[127 - 8 * m -: 8];
+    for (int m = 0; m < 16; m++) q_x[127 - 8 * m -: 8] = x_rot[1] ? q_w[127 - 8 * ((m + 2) & 15) -: 8] : q_w[127 - 8 * m -: 8];
+    for (int m = 0; m < 16; m++) q_y[127 - 8 * m -: 8] = x_rot[2] ? q_x[127 - 8 * ((m + 4) & 15) -: 8] : q_x[127 - 8 * m -: 8];
+    for (int m = 0; m < 16; m++) x_rd[127 - 8 * m -: 8] = x_rot[3] ? q_y[127 - 8 * ((m + 8) & 15) -: 8] : q_y[127 - 8 * m -: 8];
 end
 assign m_rdata   = x_rd[127:96];
 assign m_rdata16 = x_rd;
+
+// the OSTask's type, as libultra's osSpTaskLoad leaves it in DMEM 0xFC0 (a DMA of whole words)
+always_ff @(posedge clk) begin
+    if (rst) task_aud <= 1'b0;
+    else if (dm_valid && dm_we && dm_addr[11:2] == 10'h3F0) task_aud <= dm_wdata == 32'd2;
+end
 
 // ------------------------------------------------------------ registers --
 logic        st_halt, st_broke, st_sstep, st_intbrk;
@@ -215,11 +232,16 @@ assign status = {17'd0, st_sig, st_intbrk, st_sstep, 1'b0, p_full, dma_bf, st_br
 assign halted = st_halt;
 assign su_run = !st_halt;
 
+// SP_RD_LEN / SP_WR_LEN as they read: of the running transfer, the rows left less one and the bytes left in the row,
+// less 8 (counted down as the words go); after one, a count of 0 and a length of 0xFF8; 0 after reset
+logic [7:0]  rd_cnt;
+logic [11:3] rd_len;
+logic        dma_any;                 // a transfer has run
 function automatic logic [31:0] cop0_rd(input logic [3:0] r);
     unique case (r)
     4'd0:  return {19'd0, sp_addr, 3'd0};
     4'd1:  return {8'd0, ram_addr, 3'd0};
-    4'd2, 4'd3: return {d_skip, 3'd0, 20'h00FF8};          // as a DMA leaves them: the skip, the count 0, the length run out
+    4'd2, 4'd3: return {d_skip, 3'd0, rd_cnt, rd_len, 3'd0};   // the running transfer's skip, rows and row bytes left
     4'd4:  return status;
     4'd5:  return {31'd0, p_full};
     4'd6:  return {31'd0, dma_bf};          // (games check for busy right after starting)
@@ -232,9 +254,9 @@ function automatic logic [31:0] cop0_rd(input logic [3:0] r);
     endcase
 endfunction
 
-// COP0, from the scalar unit's E stage
-wire         mfc0 = c_valid && is_cop0 && c_lins[25:21] == 5'd0;
-wire         mtc0 = c_valid && is_cop0 && c_lins[25:21] == 5'd4;
+// COP0, from the scalar unit's E stage (a pair's: in the cycle the vector unit takes its computation)
+wire         mfc0 = c_valid && c_done && is_cop0 && c_lins[25:21] == 5'd0;
+wire         mtc0 = c_valid && c_done && is_cop0 && c_lins[25:21] == 5'd4;
 wire  [3:0]  c0r  = c_lins[14:11];
 wire         mt_dma = mtc0 && (c0r == 4'd2 || c0r == 4'd3);
 
@@ -287,6 +309,8 @@ wire  [31:0] d_len   = p_len;
 wire         d_rd0   = p_rd0;
 wire  [9:0]  sp_word = {sp_addr[11:3], d_half};
 assign dma_busy = ds != D_IDLE;
+assign rd_cnt   = ds == D_IDLE ? 8'd0 : g_rows;
+assign rd_len   = ds == D_IDLE ? (dma_any ? 9'h1FF : 9'h000) : g_words[9:1] - 9'd1 + {8'd0, g_words[0]};
 
 assign r_valid  = (ds == D_IN && !q_done) || (ds == D_OUT && ob_n != 2'd0);
 assign r_we     = ds == D_OUT;
@@ -308,6 +332,7 @@ wire         sp_wr   = wq_v;                               // a word is written 
 // (IMEM is only ever written by a DMA)
 wire         dm_rd   = ds == D_OUT && !d_im && 2'(pf_n + 2'(pf_rd)) < 2'd2;   // out of DMEM: a pair read (from registers: m_stall's)
 assign dm_valid = (sp_wr && !d_im) || dm_rd;
+assign tr_mw    = dm_valid && tr_e_mem;
 assign dm_we    = sp_wr;
 assign dm_addr  = ds == D_OUT ? {np, 3'b000} : {sp_word, 2'b00};
 assign dm_wdata = wq_d;
@@ -316,7 +341,7 @@ assign iw_addr  = ds == D_OUT ? {np, iq != 2'd0} : sp_word;
 assign iw_data  = wq_d;
 
 assign c_res  = is_cop0 ? cop0_rd(c0r) : v_res;
-assign c_done = !is_cop0 ? v_done : 1'b1;
+assign c_done = (c_pr || !is_cop0) ? v_done : 1'b1;
 
 // one writer of the SP registers a cycle: the microcode (MTC0) first, the
 // host when it is not there (h_ready)
@@ -329,14 +354,16 @@ assign dpc_start_we  = mtc0 && c0r == 4'd8;
 assign dpc_end_we    = mtc0 && c0r == 4'd9;
 assign dpc_status_we = mtc0 && c0r == 4'd11;
 assign dpc_wdata = c_b;
-assign h_rdata = h_addr == 4'd8 ? {20'd0, pc_next} : cop0_rd(h_addr);
+// (the host's reads: SP_PC, or one of the eight SP registers -- the SoC maps no other word of the window than these to h_addr
+// 0 to 8; the microcode alone reads the DPC registers)
+assign h_rdata = h_addr[3] ? {20'd0, pc_next} : cop0_rd({1'b0, h_addr[2:0]});
 
 always_ff @(posedge clk) begin
     if (rst) begin
         st_halt <= 1'b1; st_broke <= 1'b0; st_sstep <= 1'b0; st_intbrk <= 1'b0; st_sig <= 8'd0;
         p_full <= 1'b0; p_len <= '0; p_rd0 <= 1'b0;
         sem <= 1'b0; irq <= 1'b0; sp_addr <= '0; ram_addr <= '0; sp_addr_w <= '0; ram_addr_w <= '0; d_skip <= '0;
-        ds <= D_IDLE; d_half <= 1'b0; q_half <= 1'b0; q_done <= 1'b0;
+        ds <= D_IDLE; d_half <= 1'b0; q_half <= 1'b0; q_done <= 1'b0; dma_any <= 1'b0;
     end else begin
         // ---- register writes
         if (w_en) unique case (w_reg)
@@ -363,6 +390,8 @@ always_ff @(posedge clk) begin
         default: ;
         endcase
         if ((mfc0 && c0r == 4'd7) || (h_rd && h_addr == 4'd7)) sem <= 1'b1;   // the semaphore: read (the microcode's or the host's), then taken
+        // single step: halted again as an instruction (a slot) leaves E
+        if (st_sstep && tr_e) st_halt <= 1'b1;
         if (su_brk) begin
             st_halt <= 1'b1; st_broke <= 1'b1;
             if (st_intbrk) irq <= 1'b1;
@@ -399,7 +428,7 @@ always_ff @(posedge clk) begin
             d_half  <= 1'b0; q_half <= 1'b0; q_done <= 1'b0;
             sp_addr <= sp_addr_w; ram_addr <= ram_addr_w;      // from the addresses last written
             np <= sp_addr_w[11:3]; ob_n <= 2'd0; iq <= 2'd0; pf_h <= 1'b0; pf_n <= 2'd0; pf_rd <= 1'b0;
-            ds <= d_rd0 ? D_IN : D_OUT;
+            ds <= d_rd0 ? D_IN : D_OUT; dma_any <= 1'b1;
         end
         D_IN:    if (sp_wr && d_last) ds <= D_END;
         D_OUT: begin

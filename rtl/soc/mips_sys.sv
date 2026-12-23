@@ -1,5 +1,5 @@
 // Mirlo's game CPU on the MIPS SoC: mips_core (rtl/mips/mips_core.sv) with
-// MIRLO's memory map -- no TLB, big-endian (the N64's order), every address
+// MIRLO's memory map -- the N64 game's TLB, big-endian (the N64's order), every address
 // physical but the N64 window:
 //   0x4000_0000-0x43FF_FFFF  SDRAM, cached (the s_* port: lines and words)
 //   0x1FC0_0000-0x1FC0_0FFF  the boot ROM (KSEG1 0xBFC0_0000: the reset
@@ -47,6 +47,10 @@ module mips_sys #(
     input  wire         st_full, st_done,
     input  wire         irq,                // Cause.IP2
     input  wire         irq_mon,            // MIRLO_MON: the monitor level's interrupt
+    // the other masters' writes into the SDRAM, for the D-cache to drop the lines they write (mips_core's SNOOP)
+    input  wire         sn_t,
+    input  wire  [21:0] sn_line,
+    output wire         sn_hold,
     output logic [31:0] dbg_pc, dbg_cause, dbg_epc
 );
 
@@ -55,33 +59,44 @@ logic [31:0] c_addr, c_wdata, c_rdata, dbg_status;
 logic [3:0]  c_strb;
 logic        hwx_on;
 
-// The TLB. An N64 game's mapped addresses are those below 0x2000_0000 (Super
-// Mario 64's title-screen head at 0x0400_0000); a miss is the N64's
-// exception, at Mirlo's vector. mips_core's translation table is in block
-// RAM, which the runtime fills from what the game maps (~75 ALMs, 4 M10K).
+// The TLB: the VR4300's, 32 entries in block RAM (mips_core's TLB_EN: tlbwi, tlbwr, tlbr, tlbp and the TLB exceptions are the CPU's own,
+// the game's). An N64 game's mapped addresses are those below 0x2000_0000 (a title screen's data at 0x0400_0000) and, with the
+// monitor, 0x5000_0000 - 0x7FFF_FFFF and 0xC000_0000 - 0xEFFF_FFFF; a miss is the game's own exception. A page that maps a device is the
+// monitor's. MIRLO_TLB_TABLES: the translation tables of mips_core's TLB_RAM instead (block RAM that the runtime fills from what the game
+// maps, ~75 ALMs and 4 M10K; n64rt.sys runs on either CPU: COP0 register 23).
+`ifdef MIRLO_TLB_TABLES
 localparam bit CPU_TLB = 1'b0;
 localparam bit CPU_TLB_RAM = 1'b1;
-// mips_core's FPG: two page registers on the fetch side, so that code run from a mapped page whose table entry is
-// cacheable (COP0 23's bit 5) goes through the I-cache. MIRLO_NO_FPG: a mapped fetch is the slow path (A/B in the sim)
-`ifdef MIRLO_NO_FPG
-localparam bit CPU_FPG = 1'b0;
 `else
-localparam bit CPU_FPG = 1'b1;
+localparam bit CPU_TLB = 1'b1;
+localparam bit CPU_TLB_RAM = 1'b0;
 `endif
+// (mips_core's page registers on the fetch side, which let code run from a mapped page whose entry is cacheable through the I-cache,
+// are part of either TLB.)
 // The VR4300's 64-bit integers (an N64 game's own code has them: its long
 // long helpers, a -mips3 compiler's register saves and block moves), by
 // mips_core's levels. What the CPU leaves out is a Reserved Instruction, for
 // the runtime to do. In: the registers, ld and sd, the unit (dadd, dsub, logic
 // and compares on 64-bit values), its d-shifts, dmult (on the DSP) and 64-bit
-// HI and LO; not ddiv: it is the runtime's.
+// HI and LO, and ddiv(u) (a bit a cycle on the divider of 64 bits)
 localparam bit CPU_W64 = 1'b1;
 localparam bit CPU_W64_ALU = 1'b1;
 localparam bit CPU_W64_SH = 1'b1;
+localparam bit CPU_W64_UA = 1'b1;       // ldl, ldr, sdl, sdr (with the d-shifts)
 localparam bit CPU_W64_MD = 1'b1;
-localparam bit CPU_W64_DIV = 1'b0;
+localparam bit CPU_W64_DIV = 1'b1;
 localparam bit CPU_FAST = FAST;
+// MIRLO_FPD64: add.d, sub.d, mul.d, abs.d, neg.d and the compares of doubles at 53 bits (mips_core's FPD64, fpu_d64.sv; COP0 register 7's bit
+// 26); off, the FPU computes doubles as floats
+`ifdef MIRLO_FPD64
+localparam bit CPU_FPD64 = 1'b1;
+`else
+localparam bit CPU_FPD64 = 1'b0;
+`endif
+// FR1: Status.FR as the VR4300 has it -- 32 FPU registers of 64 bits when it is set (mips_core's FR1: a bank of 32 upper words)
+localparam bit CPU_FR1 = 1'b1;
 // MIRLO_CPU_IC_LOG2, MIRLO_CPU_DC_LOG2: the caches' lines (the VR4300's are 512
-// and 256: 16 KiB and 8 KiB; more are block RAM only: mips_core)
+// and 512: 16 KiB and 8 KiB; more are block RAM only: mips_core)
 // MIRLO_MON: mips_core's MON -- the monitor level and the game's own exception vector, for a game that
 // runs its own libultra (docs/mips.md)
 localparam bit CPU_MON = 1'b1;
@@ -97,21 +112,29 @@ localparam bit CPU_SIW = 1'b1;
 localparam bit CPU_PI2W = CPU_PIW;
 // and the ROM's last 16 MiB (0x1300_0000..: a ROM of up to 64 MiB, mirlo_mips.sv)
 localparam bit CPU_ROM64W = CPU_PI2W;
+// mips_core's SPW: the SP's and the DPC's registers at the N64's addresses (mirlo_mips.sv: the RSP's host port's)
+localparam bit CPU_SPW = CPU_MI;
+// mips_core's SNOOP: the D-cache drops a line the RDP, the RSP's DMA or the bridge (the PI's engine, the SI's DMA)
+// writes into (mirlo_mips.sv takes those writes from the arbiter)
+`ifndef MIRLO_CPU_SNOOP
+`define MIRLO_CPU_SNOOP 0
+`endif
+localparam bit CPU_SNOOP = `MIRLO_CPU_SNOOP;
 `ifndef MIRLO_CPU_IC_LOG2
-`define MIRLO_CPU_IC_LOG2 10
+`define MIRLO_CPU_IC_LOG2 9
 `endif
 `ifndef MIRLO_CPU_DC_LOG2
-`define MIRLO_CPU_DC_LOG2 10
+`define MIRLO_CPU_DC_LOG2 9
 `endif
-mips_core #(.TLB_EN(CPU_TLB), .TLB_RAM(CPU_TLB_RAM), .FLAT(1), .BIG(1), .N64WIN(1), .MON(CPU_MON), .MI(CPU_MI), .PIW(CPU_PIW), .VIW(CPU_VIW), .AIW(CPU_AIW), .SIW(CPU_SIW), .PI2W(CPU_PI2W), .ROM64W(CPU_ROM64W), .EXC_BASE(32'h4000_0000), .W64(CPU_W64), .W64_ALU(CPU_W64_ALU), .W64_SH(CPU_W64_SH), .W64_MD(CPU_W64_MD), .W64_DIV(CPU_W64_DIV), .FAST(CPU_FAST), .FPG(CPU_FPG),
-            .IC_LOG2(`MIRLO_CPU_IC_LOG2), .DC_LOG2(`MIRLO_CPU_DC_LOG2), .XWB(XWB)) cpu (
+mips_core #(.TLB_EN(CPU_TLB), .TLB_RAM(CPU_TLB_RAM), .FLAT(1), .BIG(1), .N64WIN(1), .MON(CPU_MON), .MI(CPU_MI), .PIW(CPU_PIW), .VIW(CPU_VIW), .AIW(CPU_AIW), .SIW(CPU_SIW), .PI2W(CPU_PI2W), .ROM64W(CPU_ROM64W), .SPW(CPU_SPW), .JT(1), .PGD(1), .EXC_BASE(32'h4000_0000), .W64(CPU_W64), .W64_ALU(CPU_W64_ALU), .W64_SH(CPU_W64_SH), .W64_MD(CPU_W64_MD), .W64_DIV(CPU_W64_DIV), .W64_UA(CPU_W64_UA), .FPD64(CPU_FPD64), .FR1(CPU_FR1), .FAST(CPU_FAST),
+            .IC_LOG2(`MIRLO_CPU_IC_LOG2), .DC_LOG2(`MIRLO_CPU_DC_LOG2), .XWB(XWB), .SNOOP(CPU_SNOOP)) cpu (
     .clk, .rst, .reset_pc(32'hBFC0_0000),
     .mem_req(c_req), .mem_addr(c_addr), .mem_we(c_we), .mem_wdata(c_wdata), .mem_wstrb(c_strb), .mem_line(c_line), .mem_wrun(s_wrun),
     .mem_ack(c_ack), .mem_rvalid(c_rvalid), .mem_rdata(c_rdata),
     .st_valid, .st_dev, .st_addr, .st_data, .st_strb, .st_full, .st_done,
-    .irq_rcp(irq), .irq_mon(irq_mon),
+    .irq_rcp(irq), .irq_mon(irq_mon), .sn_t, .sn_line, .sn_hold,
     .tr_retire(), .tr_pc(), .tr_insn(), .tr_wr(), .tr_rd(), .tr_val(), .tr_exc(), .tr_exc_int(), .tr_exc_pc(),
-    .tr_exc_code(), .tr_fwe_even(), .tr_fwe_odd(), .tr_fwidx(), .tr_fweven(), .tr_fwodd(), .tr_fcr31(),
+    .tr_exc_code(), .tr_fwe_lo(), .tr_fwe_hi(), .tr_fwidx(), .tr_fwlo(), .tr_fwhi(), .tr_fcr31(),
     .dbg_pc, .dbg_cause, .dbg_status, .dbg_epc, .hwx_on
 );
 

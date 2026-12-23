@@ -56,8 +56,49 @@
         "address": "0x07100000"
       },
       {
+        "name": "Transfer Pak 1",
+        "id": 8,
+        "required": false,
+        "parameters": "0x1",
+        "extensions": [
+          "gb",
+          "gbc"
+        ],
+        "size_maximum": "0x300000",
+        "address": "0x07400000"
+      },
+      {
+        "name": "Transfer Pak 2",
+        "id": 9,
+        "required": false,
+        "parameters": "0x1",
+        "extensions": [
+          "gb",
+          "gbc"
+        ],
+        "size_maximum": "0x300000",
+        "address": "0x06E00000"
+      },
+      {
+        "name": "Gameshark choice file",
+        "id": 10,
+        "required": false,
+        "parameters": "0x0",
+        "size_maximum": "0x400000",
+        "address": "0x07800000"
+      },
+      {
+        "name": "Gameshark cheat database",
+        "id": 11,
+        "required": false,
+        "parameters": "0x08",
+        "filename": "gameshark.gsdz",
+        "size_maximum": "0xF0000",
+        "address": "0x07110000"
+      },
+      {
         "name": "Controls",
-        "id": 5,
+        "id": 12,
         "required": false,
         "parameters": "0x24",
         "nonvolatile": true,

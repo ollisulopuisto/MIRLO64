@@ -8,6 +8,7 @@
 #include <layout.h>
 #include <notice.h>
 #include "n64rt.h"
+#include "n64rt_unpack.h"
 
 const n64rt_game_t *n64rt_game;
 u32 n64rt_tv = 1;                       /* osTvType: 1 NTSC until the ROM's region says otherwise */
@@ -77,122 +78,115 @@ static u32 tv_of_region(u32 c)
 static void hooks_arm(void);
 
 
-#ifdef N64RT_OWN
-/* ---- libultra's 64-bit helpers, done here (n64rt_llsigs.h) ------------------------
- * The game's code calls them with the O32 ABI as the compiler made them: a
- * long long in a register pair, the high word first (this is big-endian), the
- * result in v0 (high) and v1 (low). The originals `break 7` on a zero divisor
- * and `break 6` on a quotient that overflows (a fault of the game's own): done
- * here as 0 -- this code runs at the game's level, where a break would reach the
- * runtime's vector, not the game's.
- *
- * Each runs behind a wrapper (llw_*, below) with the game's interrupts off: this
- * CPU takes the game's interrupt for the runtime's vector, not the game's, when
- * the instruction it interrupts is not in the game's window (KSEG0), and the
- * runtime is not. The game's Status goes back in the delay slot of the return,
- * where the next instruction is the game's again. */
-#define LL_BREAK(n) ((void)(n))
-u64 ll_ull_rshift(u64 a, u64 b) { return a >> (b & 63u); }
-u64 ll_ll_lshift(u64 a, u64 b)  { return a << (b & 63u); }
-u64 ll_ll_rshift(u64 a, u64 b)  { return (u64)((s64)a >> (b & 63u)); }
-u64 ll_ll_mul(u64 a, u64 b)     { return a * b; }
-u64 ll_ull_div(u64 a, u64 b)
-{
-    if (!b) { LL_BREAK(7); return 0; }
-    if (!((a | b) >> 32)) return (u32)a / (u32)b;
-    return a / b;
-}
-u64 ll_ull_rem(u64 a, u64 b)
-{
-    if (!b) { LL_BREAK(7); return 0; }
-    if (!((a | b) >> 32)) return (u32)a % (u32)b;
-    return a % b;
-}
-u64 ll_ll_rem(u64 a, u64 b) { return ll_ull_rem(a, b); }       /* (libultra's __ll_rem is an unsigned remainder) */
-u64 ll_ll_div(u64 a, u64 b)
-{
-    if (!b) { LL_BREAK(7); return 0; }
-    if (b == ~0ull && a == 0x8000000000000000ull) { LL_BREAK(6); return 0; }
-    return (u64)((s64)a / (s64)b);
-}
-/* the remainder with the divisor's sign: added back when the two differ */
-u64 ll_ll_mod(u64 a, u64 b)
-{
-    if (!b) { LL_BREAK(7); return 0; }
-    if (b == ~0ull && a == 0x8000000000000000ull) { LL_BREAK(6); return 0; }
-    s64 r = (s64)a % (s64)b;
-    if ((r < 0 && (s64)b > 0) || (r > 0 && (s64)b < 0)) r += (s64)b;
-    return (u64)r;
-}
-/* *q = a / d, *r = a % d, d a 16-bit number the original sign-extends and divides by as unsigned */
-void ll_ull_divremi(u64 *q, u64 *r, u64 a, s32 d)
-{
-    u64 b = (u64)(s64)(s16)d;
-    if (!b) { LL_BREAK(7); return; }
-    *q = a / b;
-    *r = a % b;
-}
-#include "n64rt_llsigs.h"
+u32 n64rt_boot_entropy;
 
-#define LL_WRAP(name) \
-    ".globl llw_" #name "\n" \
-    "llw_" #name ":\n" \
-    "    addiu $sp, $sp, -32\n" \
-    "    sw    $ra, 28($sp)\n" \
-    "    sw    $t7, 24($sp)\n"               /* (the game's Status: the patch has it there) */ \
-    "    lw    $t6, 48($sp)\n"               /* (the caller's fifth word, where the C function looks) */ \
-    "    sw    $t6, 16($sp)\n" \
-    "    jal   ll_" #name "\n" \
-    "    nop\n" \
-    "    lw    $ra, 28($sp)\n" \
-    "    lw    $t7, 24($sp)\n" \
-    "    addiu $sp, $sp, 32\n" \
-    "    jr    $ra\n" \
-    "    mtc0  $t7, $12\n"
-__asm__(".text\n.set push\n.set noreorder\n.set noat\n.set mips3\n"
-        LL_WRAP(ull_rshift) LL_WRAP(ull_rem) LL_WRAP(ull_div) LL_WRAP(ll_lshift) LL_WRAP(ll_rem)
-        LL_WRAP(ll_div) LL_WRAP(ll_mul) LL_WRAP(ull_divremi) LL_WRAP(ll_mod) LL_WRAP(ll_rshift)
-        ".set pop\n");
-#define LL_DECL(name) void llw_##name(void);
-LL_DECL(ull_rshift) LL_DECL(ull_rem) LL_DECL(ull_div) LL_DECL(ll_lshift) LL_DECL(ll_rem)
-LL_DECL(ll_div) LL_DECL(ll_mul) LL_DECL(ull_divremi) LL_DECL(ll_mod) LL_DECL(ll_rshift)
-static const struct { const u32 *w; u32 n; void *f; const char *name; } s_ll_sigs[] = { LL_SIGS };
-static void ll_patch(u32 vram, u32 len)
+/* ---- an open-source IPL3's ELF loader (N64RT_IPL3_ELF) ----------------------------------------------------
+ * What its second stage does with the ELF file it found in the ROM (elf_off): the program headers are read, and each PT_LOAD
+ * segment's p_filesz bytes go from the file to its virtual address (the rest of its p_memsz is the RDRAM's zeros, which
+ * were cleared before), a 32-bit or a 64-bit ELF (of which only the low 32 bits of the addresses count), big endian. It
+ * refuses what it refuses: a segment whose address is not 8-byte aligned or whose file offset is odd, one that does not fit
+ * the RDRAM, a little-endian file.
+ * A compressed ELF (libdragon's n64elfcompress) has a segment of type PT_N64_DECOMP, first: a decompression function, MIPS code
+ * that the IPL3 puts on its own stack and calls for each PT_LOAD segment with PF_N64_COMPRESSED -- the segment's file bytes (p_filesz
+ * of them, in the file as in the RDRAM: the IPL3 makes the DMA one byte longer when p_filesz is odd) go to p_vaddr, which is where
+ * the compressor put them, a margin past the end of the program's room, and the function unpacks them in place to p_paddr (the
+ * address of the program), returning its size. What is left of the compressed bytes outside the program is cleared (the first of
+ * [p_vaddr, p_vaddr + p_filesz) before p_paddr, else the part after the program, as the IPL3 does it). The runtime does not run
+ * that function: it knows which of libdragon's three (LZ4, aPLib, Shrinkler: n64rt_unpack.c) it is from the constants in its code,
+ * and does the same in C, from the bytes in the RDRAM -- the memory a game sees afterwards is what the IPL3's leaves, byte for byte.
+ * A function that is none of the three is refused. Returns the entry address. */
+#define PT_LOAD          1u
+#define PT_N64_DECOMP    0x64E36341u
+#define PF_N64_COMPRESSED 0x1000u
+static u32 rom_half(u32 off)
 {
-    u32 patched = 0;
-    for (u32 a = vram; a + 4u <= vram + len; a += 4u) {
-        const u32 *w = rd32(a);
-        for (u32 k = 0; k < sizeof s_ll_sigs / sizeof s_ll_sigs[0]; k++) {
-            const u32 n = s_ll_sigs[k].n;
-            if (w[0] != s_ll_sigs[k].w[0] || a + 4u * n > vram + len) continue;
-            /* a CPU that does the function's 64-bit instruction itself runs the original: shifts (W64_SH), dmultu (W64_MD);
-             * what divides (ddiv, ddivu: always the runtime's) is replaced on every CPU */
-            if (n64rt_cpu_sh && (s_ll_sigs[k].w == s_sig_ull_rshift || s_ll_sigs[k].w == s_sig_ll_lshift || s_ll_sigs[k].w == s_sig_ll_rshift)) continue;
-            if (n64rt_cpu_md && s_ll_sigs[k].w == s_sig_ll_mul) continue;
-            u32 i = 1;
-            while (i < n && w[i] == s_ll_sigs[k].w[i]) i++;
-            if (i < n) continue;
-            u32 f = (u32)(uintptr_t)s_ll_sigs[k].f;
-            u32 *d = rd32(a);
-            d[0] = 0x400F6000u;                      /* mfc0 t7, Status                  (the wrapper gives it back) */
-            d[1] = 0x35EE0001u;                      /* ori  t6, t7, 1 */
-            d[2] = 0x39CE0001u;                      /* xori t6, t6, 1                   (interrupts off) */
-            d[3] = 0x408E6000u;                      /* mtc0 t6, Status */
-            d[4] = 0;
-            d[5] = 0x3C190000u | (f >> 16);          /* lui  t9, hi */
-            d[6] = 0x37390000u | (f & 0xFFFFu);      /* ori  t9, t9, lo */
-            d[7] = 0x03200008u;                      /* jr   t9 */
-            d[8] = 0;
-            patched++;
-#ifdef N64RT_DEBUG
-            n64rt_log("n64rt: __%s at %08lx done in the runtime\n", s_ll_sigs[k].name, (unsigned long)a);
-#endif
-            break;
+    const u32 w = n64rt_rom_word(off & ~3u);
+    return (off & 2u) ? (w & 0xFFFFu) : (w >> 16);
+}
+/* the bytes of [a, b) of the RDRAM (a game address's low bits) cleared */
+static void rd_zero(u32 a, u32 b)
+{
+    for (; a < b && (a & 3u); a++) *(volatile u8 *)(uintptr_t)N64RT_K0(a) = 0;
+    for (; a + 4u <= b; a += 4u) *rd32(a) = 0;
+    for (; a < b; a++) *(volatile u8 *)(uintptr_t)N64RT_K0(a) = 0;
+}
+/* n bytes of the ROM at off to the RDRAM at pa (the words of it when both are aligned) */
+static __attribute__((noinline)) void rom_to_rdram(u32 pa, u32 off, u32 n)
+{
+    u32 done = 0;
+    if (!(off & 3u) && !(pa & 3u))
+        for (; done + 4u <= n; done += 4u) *rd32(pa + done) = n64rt_rom_word(off + done);
+    if (done < n) n64rt_rom_copy(rd32(pa + done), off + done, n - done);
+}
+/* which decompressor an ELF's PT_N64_DECOMP segment is (its first 1 KiB of code: n64rt_unpack_kind) */
+static __attribute__((noinline)) int decomp_kind(u32 off, u32 size)
+{
+    u32 code[256];
+    const u32 nw = size / 4u < 256u ? size / 4u : 256u;
+    for (u32 k = 0; k < nw; k++) code[k] = n64rt_rom_word(off + 4u * k);
+    return n64rt_unpack_kind(code, nw);
+}
+static u32 load_elf(const n64rt_game_t *g)
+{
+    const u32 e = g->elf_off;
+    const u32 id = n64rt_rom_word(e + 4u);
+    const int elf64 = (id >> 24) == 2u;
+    if (((id >> 16) & 0xFFu) == 1u) n64rt_fatal("n64rt: the ROM's ELF is little endian\n");
+    const u32 phsz = elf64 ? 0x38u : 0x20u;
+    const u32 phoff = n64rt_rom_word(e + (elf64 ? 0x20u + 4u : 0x1Cu));
+    const u32 phnum = rom_half(e + (elf64 ? 0x38u : 0x2Cu));
+    const u32 entry = n64rt_rom_word(e + (elf64 ? 0x18u + 4u : 0x18u));
+    int kind = 0;                                       /* the decompression function's (n64rt_unpack_kind), if there is one */
+    for (u32 i = 0; i < phnum; i++) {
+        const u32 ph = e + phoff + phsz * i;
+        const u32 type = n64rt_rom_word(ph);
+        const u32 off = n64rt_rom_word(ph + (elf64 ? 4u * 3u : 4u)), vaddr = n64rt_rom_word(ph + (elf64 ? 4u * 5u : 8u));
+        const u32 paddr = n64rt_rom_word(ph + (elf64 ? 4u * 7u : 12u));
+        const u32 size = n64rt_rom_word(ph + (elf64 ? 4u * 9u : 16u)), memsz = n64rt_rom_word(ph + (elf64 ? 4u * 11u : 20u));
+        const u32 flags = n64rt_rom_word(ph + (elf64 ? 4u : 24u));
+        if (type != PT_LOAD && type != PT_N64_DECOMP) continue;
+        if (!size) continue;
+        const int packed = type == PT_LOAD && (flags & PF_N64_COMPRESSED);
+        if (type == PT_N64_DECOMP) {
+            /* its code is not run: which of the three it is, from its instructions' constants (all of it is read: it is a few hundred bytes) */
+            if (e + off + size > g->rom_size) n64rt_fatal("n64rt: ELF segment %lu is beyond the end of the ROM\n", (unsigned long)i);
+            kind = decomp_kind(e + off, size);
+            if (!kind) n64rt_fatal("n64rt: the ROM's ELF is compressed with a decompression function (segment %lu, %lu bytes) that is not libdragon's LZ4, aPLib or Shrinkler\n",
+                                   (unsigned long)i, (unsigned long)size);
+            if (!vaddr) continue;                       /* (the IPL3 puts it on its stack: it is not in the game's memory) */
+        }
+        if (packed && !kind) n64rt_fatal("n64rt: ELF segment %lu is compressed and the ELF has no decompression function before it\n", (unsigned long)i);
+        if (vaddr & 7u) n64rt_fatal("n64rt: ELF segment %lu: the address %08lx is not 8-byte aligned\n", (unsigned long)i, (unsigned long)vaddr);
+        if (off & 1u) n64rt_fatal("n64rt: ELF segment %lu: the file offset %08lx is odd\n", (unsigned long)i, (unsigned long)off);
+        if (vaddr + memsz > 0x80000000u + g->mem_size || vaddr < 0x80000000u)
+            n64rt_fatal("n64rt: ELF segment %lu (%08lx, %lu bytes) does not fit the RDRAM\n", (unsigned long)i, (unsigned long)vaddr, (unsigned long)memsz);
+        if (packed && (paddr + memsz > 0x80000000u + g->mem_size || paddr < 0x80000000u || vaddr + size + (size & 1u) > 0x80000000u + g->mem_size))
+            n64rt_fatal("n64rt: ELF segment %lu (compressed: %08lx, %lu bytes, to %08lx, %lu) does not fit the RDRAM\n", (unsigned long)i,
+                        (unsigned long)vaddr, (unsigned long)size, (unsigned long)paddr, (unsigned long)memsz);
+        if (e + off + size > g->rom_size) n64rt_fatal("n64rt: ELF segment %lu is beyond the end of the ROM\n", (unsigned long)i);
+        printf("n64rt: ELF segment %lu: %lu bytes of ROM %08lx to %08lx (%lu in RDRAM)\n", (unsigned long)i, (unsigned long)size,
+               (unsigned long)(e + off), (unsigned long)vaddr, (unsigned long)memsz);
+        const u32 pa = vaddr & 0x1FFFFFFFu;
+        /* (the IPL3's DMA of a compressed segment of an odd size has one byte more, that the file has after it) */
+        const u32 n = packed && (size & 1u) && e + off + size + 1u <= g->rom_size ? size + 1u : size;
+        rom_to_rdram(pa, e + off, n);
+        if (packed) {
+            const u32 po = paddr & 0x1FFFFFFFu;
+            u32 c0; __asm__ volatile("mfc0 %0, $9" : "=r"(c0));
+            const int dec = n64rt_unpack(kind, (const u8 *)(uintptr_t)N64RT_K0(pa), size, (u8 *)(uintptr_t)N64RT_K0(po), memsz);
+            u32 c1; __asm__ volatile("mfc0 %0, $9" : "=r"(c1));
+            if (dec < 0) n64rt_fatal("n64rt: ELF segment %lu: the compressed stream (level %d) is damaged\n", (unsigned long)i, kind);
+            printf("n64rt: ELF segment %lu: level %d, unpacked to %08lx: %lu bytes (CP0 Count: %lu)\n", (unsigned long)i, kind, (unsigned long)paddr,
+                   (unsigned long)dec, (unsigned long)(c1 - c0));
+            /* what is left of the compressed bytes outside the program */
+            const u32 po_end = po + (u32)dec, pa_end = pa + size;
+            if (pa < po) rd_zero(pa, pa_end < po ? pa_end : po);
+            else if (pa_end > po_end) rd_zero(pa > po_end ? pa : po_end, pa_end);
         }
     }
-    (void)patched;
+    return entry;
 }
-#endif
+
 void n64rt_run(const n64rt_game_t *g)
 {
     n64rt_game = g;
@@ -213,7 +207,16 @@ void n64rt_run(const n64rt_game_t *g)
     /* The RDP's hidden-bit plane (layout.h LAYOUT_HID: the coverage's other two bits of each 16-bit word of RDRAM):
      * all ones, as the hardware starts it -- a pixel the RDP has not drawn has the coverage its bit 0 says (7 or 3) */
     for (u32 a = 0; a < 0x00100000u; a += 4) *(volatile u32 *)(uintptr_t)(LAYOUT_HID + a) = 0xFFFFFFFFu;
-    for (u32 i = 0; i < g->boot_len / 4u; i++) *rd32(g->boot_vram + 4u * i) = n64rt_rom_word(g->boot_rom + 4u * i);
+    /* An open-source IPL3 that loads an ELF file (N64RT_IPL3_ELF) puts each of its segments where it says; the console's
+     * copies boot_len bytes from ROM 0x1000 to the entry. */
+    u32 entry = g->entry;
+    if (g->ipl3 == N64RT_IPL3_ELF) {
+        u32 c; __asm__ volatile("mfc0 %0, $9" : "=r"(c));
+        n64rt_boot_entropy = c ^ 0x9E3779B9u;           /* (what it collects of the boot's timing) */
+        entry = load_elf(g);
+        *rd32(0x1A4u) = n64rt_boot_entropy;             /* (and keeps a copy for a warm boot, in the RDRAM's low area) */
+    } else
+        for (u32 i = 0; i < g->boot_len / 4u; i++) *rd32(g->boot_vram + 4u * i) = n64rt_rom_word(g->boot_rom + 4u * i);
     /* What IPL3 leaves in the RDRAM's first 0x400 bytes: for a CIC-6103 boot, a copy of its own code, ROM 0x4C0..0x8C0 at 0
      * (the game's boot segment, from 0x400 on, covers the rest). Banjo-Kazooie checks three of those words -- 0x1D8, 0x22C,
      * 0x238 (a lui/lw from 0xA0000000, compared with the ROM's own 0x698, 0x6EC, 0x6F8) -- and when one differs it keeps its
@@ -265,13 +268,15 @@ void n64rt_run(const n64rt_game_t *g)
      * decimal CIC number (6101..6106), which no boot code leaves there; libultra itself does not read it.
      * A game's own libultra (N64RT_OWN) has osTvType from the ROM's region (tv_of_region): the console is the one the cartridge
      * was made for; the VI's timing follows what the game then programs (V_SYNC: rtl/soc/rcp_vi.sv), starting from this. */
-    *rd32(BOOT_TV_TYPE) = n64rt_tv;
-    *rd32(BOOT_ROM_TYPE) = 0;
-    *rd32(BOOT_ROM_BASE) = 0xB0000000u;
-    *rd32(BOOT_RESET_TYPE) = 0;
-    *rd32(BOOT_CIC_ID) = n64rt_cic_id(g->cic);
-    *rd32(BOOT_VERSION) = 0;
-    *rd32(BOOT_MEM_SIZE) = g->mem_size;
+    if (g->ipl3 != N64RT_IPL3_ELF) {        /* (the ELF loader's boot flags are in DMEM: n64rt_gfx_init) */
+        *rd32(BOOT_TV_TYPE) = n64rt_tv;
+        *rd32(BOOT_ROM_TYPE) = 0;
+        *rd32(BOOT_ROM_BASE) = 0xB0000000u;
+        *rd32(BOOT_RESET_TYPE) = 0;
+        *rd32(BOOT_CIC_ID) = n64rt_cic_id(g->cic);
+        *rd32(BOOT_VERSION) = 0;
+        *rd32(BOOT_MEM_SIZE) = g->mem_size;
+    }
 
 #ifdef N64RT_OWN
     /* The CPU's translation tables are the runtime's to fill (mips_core TLB_RAM): a game's Super Mario 64 maps its Goddard
@@ -286,7 +291,10 @@ void n64rt_run(const n64rt_game_t *g)
     {
         u32 c23, done = 0;
         __asm__ volatile("mfc0 %0, $23" : "=r"(c23));
-        if ((c23 & ~8u) == 0x54420001u) {
+        if ((c23 >> 8) == 0x544C42u && (c23 & 2u)) {
+            /* the CPU has the VR4300's own TLB (mips_core TLB_EN): the game's TLB instructions and exceptions are the CPU's */
+            printf("n64rt: the game's own libultra, nothing of it replaced: the CPU has the VR4300's TLB\n");
+        } else if ((c23 & ~8u) == 0x54420001u) {
             printf("n64rt: the game's own libultra, nothing of it replaced: its TLB instructions are the monitor's\n");
         } else {
             for (u32 i = 0; i < g->npatches; i++) {
@@ -335,14 +343,9 @@ void n64rt_run(const n64rt_game_t *g)
 #endif
 
     n64rt_os_init();
-#ifdef N64RT_OWN
-    /* (after the CPU is probed: what it does itself stays the game's) */
-    ll_patch(g->boot_vram, g->boot_len);               /* (but the compiler's 64-bit helpers: n64rt_llsigs.h) */
-    flush_cpu_dcache();
-    flush_cpu_icache();
-#endif
+    if (n64rt_picker_cycles) n64rt_os_count_rewind(n64rt_picker_cycles);       /* (a wait in the picker is not the game's age) */
     n64rt_io_init();
-    n64rt_os_start(g->entry, N64RT_K0(g->mem_size - 0x10u));     /* (the RDRAM's top: 8 MiB is not an address of the window) */
+    n64rt_os_start(entry, N64RT_K0(g->mem_size - 0x10u));     /* (the RDRAM's top: 8 MiB is not an address of the window) */
 }
 
 /* ---- the functions in code loaded later (n64rt.h) ---------------------------------
@@ -435,14 +438,15 @@ static void late_apply(int all)
  * n64rt_boot_rom) or as one game file (tools/make_mirlo_game.py: the port's
  * program and the ROM as block ROM0, the port's Makefile's
  * ROM0@0x100000=<rom.z64>; n64rt_boot_game_file). The ROM is read where
- * that leaves it (layout.h): what the Pocket loaded from 1 MiB to 33 MiB is
- * in the PSRAM, the rest of it in the SDRAM, where the bridge wrote it -- all
+ * that leaves it (layout.h): the first 30 MiB are in PSRAM, and the rest
+ * is in SDRAM, where the bridge wrote it -- all
  * through the core's window, N64RT_ROM_WIN. Nothing is moved. The port links its boot stack below
  * N64RT_ROM_FILE_OFF (--defsym=_fstack=0x400FFFF0). */
 #define FILE_SDRAM 0x40000000u
 static void no_rom(const char *msg) __attribute__((noreturn));
 static void no_rom(const char *msg)
 {
+    apf_bridge_savestate_write(0);          /* (no game: no save state, n64rt_state.c) */
     printf("n64rt: %s\n", msg);
     notice(N64RT_RDRAM_SDRAM, msg);         /* (on the screen too: nothing of the game's is in the RDRAM yet) */
     for (;;) ;
@@ -467,6 +471,7 @@ void n64rt_rom_copy(void *dst, u32 off, u32 size)
         d[i] = (u8)(w >> (24u - 8u * (a & 3u)));
     }
 }
+#define CPU_LEVELS 0xF8000000u          /* COP0 7: ALU, SH, MD, DIV and UA (the 64-bit adds, shifts, multiplies, divides and unaligned accesses) */
 /* what both ways in begin with */
 static void boot_checks(void)
 {
@@ -475,6 +480,14 @@ static void boot_checks(void)
      * run on it, so the Pocket reads back from them what it loaded. */
     if (*(const volatile u32 *)(uintptr_t)(0xBFC00000u + LAYOUT_MARK_OFS) != LAYOUT_MARK)
         no_rom("This program needs a newer Mirlo core, with its data.json: nothing was started. The saves are as they were.");
+    /* The bitstream and this program are a pair: the CPU does every 64-bit integer instruction itself (the runtime does none for
+     * it), and says which levels it has in COP0 7's bits 31..27 -- ALU, SH, MD, DIV, UA (mips_core's W64_*); a core before them
+     * reads 0 there. */
+    {
+        u32 mctl; __asm__ volatile("mfc0 %0, $7" : "=r"(mctl));
+        if ((mctl & CPU_LEVELS) != CPU_LEVELS)
+            no_rom("This program needs a newer Mirlo core, whose CPU does the 64-bit instructions: nothing was started. The saves are as they were.");
+    }
     /* (the ROM in the PSRAM and its window: MONITOR.ID bit 7, and the chips set up, bit 8) */
     while ((monitor_id_read() & 0xFFFF0180u) != 0x4D4F0180u) {
         if ((monitor_id_read() & 0xFFFF0080u) != 0x4D4F0080u) no_rom("This program needs a newer Mirlo core: nothing was started.");
@@ -489,15 +502,15 @@ static void rom_at(n64rt_game_t *g, u32 off, u32 size)
     g->rom_sdram = FILE_SDRAM + off;
     g->rom_size = size;
 #ifdef N64RT_DEBUG
-    if (size > N64RT_ROM_PSRAM_MAX) {
+    if (size > N64RT_ROM_SPLIT) {
         /* (what a simulation compares with the file: words either side of where the SDRAM's part starts and the last one,
          * and a copy across it) */
         const n64rt_game_t *was = n64rt_game;
         n64rt_game = g;
         u8 b[16];
-        const u32 t = N64RT_ROM_PSRAM_MAX, at[4] = { t - 4u, t, t + 0x00800000u, size - 4u };
+        const u32 t = N64RT_ROM_SPLIT, at[4] = { t - 4u, t, t + 0x00800000u, size - 4u };
         n64rt_rom_copy(b, t - 6u, 16);
-        printf("n64rt: a ROM of %lu bytes, from %08lx on in the SDRAM: words", (unsigned long)size, (unsigned long)t);
+        printf("n64rt: a ROM of %lu bytes, from %08lx on in SDRAM: words", (unsigned long)size, (unsigned long)t);
         for (int i = 0; i < 4; i++) if (at[i] < size) printf(" %08lx=%08lx", (unsigned long)at[i], (unsigned long)n64rt_rom_word(at[i]));
         printf("; bytes at %08lx:", (unsigned long)(t - 6u));
         for (int i = 0; i < 16; i++) printf(" %02x", b[i]);

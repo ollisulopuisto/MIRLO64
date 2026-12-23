@@ -16,12 +16,13 @@
 #include <string.h>
 #include <generated/csr.h>
 #include <generated/soc.h>
+#include <notice.h>
 #include "n64rt.h"
+#include "n64rt_cart.h"
 
 /* A thread's saved state (n64rt_exc.S). The registers are the VR4300's 64
  * bits, upper word first; register 0's place holds EPC and Status, k0's and
- * k1's HI and LO. On the CPU without 64-bit integers (n64rt_cpu64 0) only the
- * lower words are saved and restored. */
+ * k1's HI and LO. */
 typedef struct { u32 h, l; } n64rt_reg_t;
 typedef struct {
 #ifdef N64RT_OWN
@@ -39,9 +40,8 @@ typedef struct {
 #endif
     u32 fcsr, fpr[32];
     u32 wait_ra, wait_q;            /* (debug) where in the game it last blocked, and on what */
-    u32 soft;                       /* hi and lo hold a 64-bit product or quotient of the runtime's
-                                     * making: the CPU's own HI and LO are 32 bits (its COP0 7) */
 #ifdef N64RT_OWN
+    u32 unused;                     /* (0x18C: keeps hi and lo on a doubleword, for n64rt_exc.S's sd / ld) */
     n64rt_reg_t hi, lo;             /* (0x190, 0x198) */
     u32 count_in;                   /* (0x1A0) Count on the way into the monitor: put back on the way out */
     /* the monitor's fast path (n64rt_exc.S): its scratch words -- ErrorEPC, the instruction, 8 for a load /
@@ -52,7 +52,8 @@ typedef struct {
 #endif
 } n64rt_ctx_t;
 #ifdef N64RT_OWN
-_Static_assert(__builtin_offsetof(n64rt_ctx_t, count_in) == 0x1A0 && __builtin_offsetof(n64rt_ctx_t, fast_epc) == 0x1A4 &&
+_Static_assert(__builtin_offsetof(n64rt_ctx_t, hi) == 0x190 && __builtin_offsetof(n64rt_ctx_t, lo) == 0x198 &&
+               __builtin_offsetof(n64rt_ctx_t, count_in) == 0x1A0 && __builtin_offsetof(n64rt_ctx_t, fast_epc) == 0x1A4 &&
                __builtin_offsetof(n64rt_ctx_t, fast_on) == 0x1B4 && __builtin_offsetof(n64rt_ctx_t, fast_n) == 0x1B8 &&
                __builtin_offsetof(n64rt_ctx_t, fast_next) == 0x1BC, "n64rt_exc.S's offsets");
 #endif
@@ -60,12 +61,9 @@ _Static_assert(__builtin_offsetof(n64rt_ctx_t, count_in) == 0x1A0 && __builtin_o
 static inline void gset(n64rt_ctx_t *x, u32 r, u32 v) { if (r) { x->g[r].l = v; x->g[r].h = (u32)((s32)v >> 31); } }
 /* a register's lower word (register 0's place is EPC and Status: it reads as 0) */
 static inline u32 g32(const n64rt_ctx_t *x, u32 r) { return r ? x->g[r].l : 0u; }
-u32 n64rt_cpu64;                    /* the CPU has the VR4300's 64-bit integers (probed at the start) */
-u32 n64rt_cpu_alu, n64rt_cpu_sh, n64rt_cpu_md;   /* ... and runs dadd, dsub and the 64-bit logic; the d-shifts; dmult(u) with a
-                                     * HI and LO of 64 bits (mips_core's W64_ALU, W64_SH, W64_MD: COP0 7's bits 31-29, so one build
-                                     * runs on every bitstream). ddiv(u) is the runtime's on all of them (W64_DIV is
-                                     * not in the SoC) */
-static volatile u32 s_probe;
+/* a register whole, and a 64-bit value into one (the CPU keeps the upper halves: the VR4300's 64-bit registers) */
+static inline u64 g64(const n64rt_ctx_t *x, u32 r) { return r ? (u64)x->g[r].h << 32 | x->g[r].l : 0u; }
+static inline void gset64(n64rt_ctx_t *x, u32 r, u64 v) { if (r) { x->g[r].l = (u32)v; x->g[r].h = (u32)(v >> 32); } }
 #ifndef N64RT_OWN
 _Static_assert(sizeof(n64rt_ctx_t) <= sizeof(((OSThread *)0)->context), "context area");
 #endif
@@ -98,10 +96,20 @@ void n64rt_log(const char *fmt, ...)
 }
 void n64rt_fatal(const char *fmt, ...)
 {
-    __asm__ volatile("mtc0 %0, $12" :: "r"(0u));
-    va_list ap; va_start(ap, fmt); vprintf(fmt, ap); va_end(ap);
+    {   /* (interrupts off, and only that: at the monitor level Status.ERL is set -- the runtime's code is at unmapped addresses
+         * only while it is --, and a 0 here let the next fetch of the runtime's own code miss the game's tables) */
+        u32 st; __asm__ volatile("mfc0 %0, $12" : "=r"(st));
+        __asm__ volatile("mtc0 %0, $12\n\tnop\n\tnop" :: "r"(st & ~1u));
+    }
+    static char s_msg[400];
+    va_list ap; va_start(ap, fmt); vsnprintf(s_msg, sizeof s_msg, fmt, ap); va_end(ap);
+    printf("%s", s_msg);
     printf("n64rt: halted (thread %ld)\n", n64rt_cur ? (long)n64rt_cur->id : -1L);
-    for (;;) ;
+    /* on the screen too, for a Pocket with no cable on it: the picture is the runtime's own (the VI in hardware off), over the RDRAM's
+     * first 150 KiB -- the game is not going on */
+    monitor_ctl_write(1u);
+    notice(N64RT_RDRAM_SDRAM, s_msg);
+    for (;;) n64rt_restart_poll();                       /* (the core's "Restart Game" starts the game over from here too) */
 }
 
 /* ---- interrupts ------------------------------------------------------------ */
@@ -590,8 +598,7 @@ void n64rt_tick(void)
  * Since the start, a few lines every 60 fields: each replaced function's
  * calls (n64rt_exc.S counts them on their way in), the exceptions by cause
  * with the time they took from the vector to eret (Count's ticks, two clocks
- * each; on the CPU with 64-bit integers), the switches from a thread to
- * another, and the registers the game reached itself -- each one's reads and
+ * each), the switches from a thread to another, and the registers the game reached itself -- each one's reads and
  * writes, and the time for them all. */
 u32 n64rt_stats[512] __attribute__((aligned(4096)));
 u32 n64rt_stat_in, n64rt_stat_out;
@@ -641,15 +648,21 @@ static void stat_exc(u32 code)
  * a word load or store to a register n64rt_hw_read/write know is done on
  * its behalf; anything else stays fatal. */
 static int branch_next(n64rt_ctx_t *x, u32 pc, u32 *next);
-static u64 r64(const n64rt_ctx_t *x, u32 r);
-static void w64(n64rt_ctx_t *x, u32 r, u64 v);
 /* the instruction at pc: in KSEG0 (the game's) or the runtime's own memory,
  * or in a page the game mapped -- read through what it maps to, not through
  * the CPU's tables: this is the exception handler */
+#ifdef N64RT_OWN
+extern n64rt_ctx_t n64rt_mon_ctx;
+/* pc is the runtime's own code: the SDRAM, from code of the runtime's that the game called (the game's Status
+ * has bit 4 then). Otherwise, while the game runs, 0x2000_0000 - 0x4FFF_FFFF are addresses it maps (mips_core, game_view). */
+static int rt_code(u32 pc) { return (pc >> 28) == 0x4u && (n64rt_mon_ctx.status & 0x10u); }
+#else
+static int rt_code(u32 pc) { return (pc >> 28) == 0x4u; }
+#endif
 static int insn_at(u32 pc, u32 *insn)
 {
     u32 pa;
-    if ((pc >> 28) == 0x8u || (pc >> 28) == 0x4u) { *insn = *(volatile u32 *)(uintptr_t)pc; return 1; }
+    if ((pc >> 28) == 0x8u || rt_code(pc)) { *insn = *(volatile u32 *)(uintptr_t)pc; return 1; }
     if (!n64rt_tlb_phys(pc, &pa)) return 0;
     *insn = *(volatile u32 *)(uintptr_t)(0x80000000u | (pa & ~3u));
     return 1;
@@ -660,7 +673,7 @@ static int emulate_none(n64rt_ctx_t *x, u32 op, u32 rt)
 {
     switch (op) {
     case 0x20: case 0x24: case 0x21: case 0x25: case 0x23: case 0x22: case 0x26: case 0x27: if (rt) gset(x, rt, 0); return 1;   /* loads */
-    case 0x37: w64(x, rt, 0); return 1;                                                                              /* ld */
+    case 0x37: gset64(x, rt, 0); return 1;                                                                           /* ld */
     case 0x28: case 0x29: case 0x2B: case 0x2A: case 0x2E: case 0x3F: case 0x39: case 0x3D: return 1;                /* stores */
     case 0x31: x->fpr[rt] = 0; return 1;                                                                             /* lwc1 */
     case 0x35: x->fpr[rt | 1u] = 0; x->fpr[rt & ~1u] = 0; return 1;                                                  /* ldc1 */
@@ -678,8 +691,23 @@ static int emulate_hw(n64rt_ctx_t *x, u32 cause)
 #else
     u32 badv; __asm__ volatile("mfc0 %0, $8" : "=r"(badv));
 #endif
-    if ((badv >> 29) != 5u && (badv >> 29) != 4u) return 0;     /* (KSEG1 or KSEG0: a device's address) */
     u32 op = insn >> 26, rt = (insn >> 16) & 31u;
+#ifdef N64RT_OWN
+    if (n64rt_tlbreal && (badv >> 29) != 5u && (badv >> 29) != 4u) {
+        /* A mapped address: the CPU translated it, and the page names no RDRAM of the console's -- a register of the RCP, the
+         * cartridge, or nothing (libultra's debug port, mapped at 0xC000_0000 onto a bus with nothing on it: a load reads 0 and a store
+         * goes nowhere). COP0 22 has the physical address the page gave; what is below 0x2000_0000 goes on as an unmapped one. */
+        u32 pa; __asm__ volatile("mfc0 %0, $22" : "=r"(pa));
+        if (pa >= 0x20000000u) {
+            if (bd && !branch_next(x, x->epc, &next)) return 0;
+            if (!emulate_none(x, op, rt)) return 0;
+            x->epc = next;
+            return 1;
+        }
+        badv = 0xA0000000u | pa;
+    }
+#endif
+    if ((badv >> 29) != 5u && (badv >> 29) != 4u) return 0;     /* (KSEG1 or KSEG0: a device's address) */
     if ((badv & 0x1FFFFFFFu) < 0x03F00000u) {
 #ifdef N64RT_OWN
         /* Past the RDRAM the console has (8 MiB here), below the RCP: nothing. A game that sizes the memory itself goes on a megabyte
@@ -704,7 +732,8 @@ static int emulate_hw(n64rt_ctx_t *x, u32 cause)
 }
 /* An access to the RCP's side of the bus is a 32-bit one, whatever the instruction. What the hardware does with the others
  * (n64-systemtest's spmem / pifram / cart_memory groups; the same for every RCP register):
- *   lb lbu lh lhu   the aligned word is read and the byte or half taken out of it (as it always was here)
+ *   lb lbu lh lhu   the aligned word is read and the byte or half taken out of it (as it always was here; the cartridge's: n64rt_cart.h)
+ *   lwu             the word, zero-extended
  *   lwl lwr         the aligned word, merged into the register
  *   sb sh           the WHOLE word is written, the register shifted to the byte's or half's lane and zeros below it -- the other
  *                   lanes are not left alone: sb of 0x12345678 at offsets 0, 1, 2, 3 writes 0x78000000, 0x56780000, 0x34567800,
@@ -721,11 +750,13 @@ static int emulate_hw_at(n64rt_ctx_t *x, u32 insn, u32 op, u32 rt, u32 badv)
     u32 v;
     switch (op) {
     case 0x23: case 0x20: case 0x24: case 0x21: case 0x25: {            /* lw lb lbu lh lhu */
-        if (!n64rt_hw_read(badv & ~3u, &v)) return 0;
-        if (op == 0x20) v = (u32)(s32)(s8)(v >> (24 - 8 * k));
-        else if (op == 0x24) v = (v >> (24 - 8 * k)) & 0xFFu;
-        else if (op == 0x21) v = (u32)(s32)(s16)(v >> (16 - 8 * (k & 2u)));
-        else if (op == 0x25) v = (v >> (16 - 8 * (k & 2u))) & 0xFFFFu;
+        /* (a cartridge's byte or half in an odd halfword is the next one's: n64rt_cart.h) */
+        const u32 ba = op == 0x23 ? badv : n64rt_cart_sub_addr(badv), ka = ba & 3u;
+        if (!n64rt_hw_read(ba & ~3u, &v)) return 0;
+        if (op == 0x20) v = (u32)(s32)(s8)(v >> (24 - 8 * ka));
+        else if (op == 0x24) v = (v >> (24 - 8 * ka)) & 0xFFu;
+        else if (op == 0x21) v = (u32)(s32)(s16)(v >> (16 - 8 * (ka & 2u)));
+        else if (op == 0x25) v = (v >> (16 - 8 * (ka & 2u))) & 0xFFFFu;
         if (rt) gset(x, rt, v);
         return 1;
     }
@@ -737,10 +768,14 @@ static int emulate_hw_at(n64rt_ctx_t *x, u32 insn, u32 op, u32 rt, u32 badv)
         if (!n64rt_hw_read(badv & ~3u, &v)) return 0;
         if (rt) gset(x, rt, (x->g[rt].l & ~(0xFFFFFFFFu >> (8u * (3u - k)))) | (v >> (8u * (3u - k))));
         return 1;
+    case 0x27:                                                          /* lwu: the word, zero-extended (the 64-bit register's upper word 0) */
+        if (!n64rt_hw_read(badv & ~3u, &v)) return 0;
+        if (rt) gset64(x, rt, (u64)v);
+        return 1;
     case 0x37: {                                                        /* ld */
         u32 lo;
         if ((badv & 7u) || !n64rt_hw_read(badv, &v) || !n64rt_hw_read(badv + 4u, &lo)) return 0;
-        w64(x, rt, (u64)v << 32 | lo);
+        gset64(x, rt, (u64)v << 32 | lo);
         return 1;
     }
     case 0x31: if (k || !n64rt_hw_read(badv, &v)) return 0; x->fpr[rt] = v; return 1;                      /* lwc1 */
@@ -750,7 +785,7 @@ static int emulate_hw_at(n64rt_ctx_t *x, u32 insn, u32 op, u32 rt, u32 badv)
     case 0x29: return !(badv & 1u) && n64rt_hw_write(badv & ~3u, g32(x, rt) << (16u - 8u * (k & 2u)));   /* sh */
     case 0x2A: return n64rt_hw_write(badv & ~3u, g32(x, rt) >> (8u * k));                                 /* swl */
     case 0x2E: return n64rt_hw_write(badv & ~3u, g32(x, rt) << (8u * (3u - k)));                          /* swr */
-    case 0x3F: return !(badv & 7u) && n64rt_hw_write(badv, (u32)(r64(x, rt) >> 32));                      /* sd */
+    case 0x3F: return !(badv & 7u) && n64rt_hw_write(badv, (u32)(g64(x, rt) >> 32));                      /* sd */
     default: return 0;
     }
 }
@@ -785,10 +820,11 @@ static u32 s_tlb_hits, s_tlb_fills, s_tlb_delivered;
 u32 n64rt_tlb_n;                        /* the entries that map something (n64rt_exc.S's tlbwi reads it) */
 #define s_tlb_n n64rt_tlb_n
 u32 n64rt_tlbram;                       /* the CPU has the translation tables */
+u32 n64rt_tlbreal;                      /* the CPU has the VR4300's own TLB (COP0 23: 'T' 'L' 'B', bit 1): no tables, no TLB entry kept here */
 /* The bits of COP0 23's write value (bit 4 is the page of the pair; the physical page is bits 28:12): valid, dirty (writable), global,
  * the fetch table, and TR_C = the page is CACHEABLE (the entry's C field, EntryLo bits 5:3, is not 2 = uncached). mips_core's fetch
- * table keeps the bit (the fetch page registers use the I-cache for a cacheable mapped page); the data tables have no field for it
- * yet and a mapped data access is uncached, a word at a time. */
+ * table keeps the bit (the fetch page registers use the I-cache for a cacheable mapped page), and so does the data table: a
+ * mapped load from a cacheable page goes through the D-cache (mips_core's PGD), any other mapped data access is uncached. */
 enum { TR_V = 1, TR_D = 2, TR_G = 4, TR_FETCH = 8, TR_C = 32 };
 /* an entry of the CPU's tables: COP0 23 stores it for EntryHi's page pair
  * and ASID -- the physical page, which page of the pair (va's bit 12), the
@@ -811,6 +847,7 @@ static void tr_flush(void)
     __asm__ volatile("mtc0 %0, $10" : : "r"(hi));
     ints_on(m);
 }
+void n64rt_tr_flush(void) { tr_flush(); }     /* (n64rt_state.c: a save state put back) */
 /* the pages of [va, va + bytes) emptied in both tables (a big range: all of them) */
 static void tr_inval(u32 va, u32 bytes)
 {
@@ -891,7 +928,7 @@ void n64rt_osUnmapTLBAll(void)
  *   tlbr   PageMask, EntryHi, EntryLo0, EntryLo1 := entry Index & 31 (G in both EntryLo: the two entries' AND)
  *   tlbp   Index := the entry EntryHi names (VPN2 under the entry's mask, ASID unless global), or P (bit 31) if none
  * The D bit (a store to a clean page is a Mod exception for the game's handler), V, G and the ASID are honoured (tlb_service); C is
- * passed on to the tables as TR_C (they do not keep it yet). A tlbr, tlbp or tlbwi that changes no translation is done in
+ * passed on to the tables as TR_C (the fetch page registers and the D-cache use it). A tlbr, tlbp or tlbwi that changes no translation is done in
  * n64rt_exc.S without the full path's register save (n64rt_mon_tlbq). */
 u32 n64rt_tlbi;                         /* the core takes the game's TLB instructions (COP0 23 bit 0) */
 #ifdef N64RT_OWN
@@ -1175,8 +1212,31 @@ void n64rt_tlbi_init(void)
 #else
 void n64rt_tlbi_init(void) { }
 #endif
+/* The CPU's own TLB (n64rt_tlbreal): where the game's entries put va, by tlbp and tlbr -- the registers they use (Index, PageMask,
+ * EntryHi, EntryLo0/1) are the game's, and are put back. 1 when a valid page of the RDRAM is named. Run at the monitor level: the
+ * game does not run meanwhile, and no interrupt of the game's own can come between the writes. */
+static int tlb_phys_real(u32 va, u32 *pa)
+{
+    u32 hi, idx, pm, lo0, lo1, r = 0;
+    CP0_GET(10, hi); CP0_GET(0, idx); CP0_GET(5, pm); CP0_GET(2, lo0); CP0_GET(3, lo1);
+    __asm__ volatile("mtc0 %0, $10\n\tnop\n\tnop\n\t.set push\n\t.set mips3\n\ttlbp\n\tnop\n\tnop\n\t.set pop" : : "r"((va & 0xFFFFE000u) | (hi & 0xFFu)));
+    u32 i; CP0_GET(0, i);
+    if (!(i & 0x80000000u)) {
+        u32 m, l0, l1;
+        __asm__ volatile(".set push\n\t.set mips3\n\ttlbr\n\tnop\n\tnop\n\t.set pop");
+        CP0_GET(5, m); CP0_GET(2, l0); CP0_GET(3, l1);
+        const u32 span = (m + 0x2000u) >> 1, lo = (va & span) ? l1 : l0;
+        if (lo & 2u) {
+            const u32 p = ((((lo >> 6) << 12) & ~(span - 1u)) | (va & (span - 1u)));
+            if (p < 0x00800000u) { *pa = p; r = 1; }
+        }
+    }
+    __asm__ volatile("mtc0 %0, $5\n\tmtc0 %1, $2\n\tmtc0 %2, $3\n\tmtc0 %3, $10\n\tmtc0 %4, $0\n\tnop\n\tnop" : : "r"(pm), "r"(lo0), "r"(lo1), "r"(hi), "r"(idx));
+    return r;
+}
 int n64rt_tlb_phys(u32 va, u32 *pa)
 {
+    if (n64rt_tlbreal) return tlb_phys_real(va, pa);
 #ifdef N64RT_OWN
     if (!s_tlb_n && !n64rt_vic_n) return 0;
 #else
@@ -1245,7 +1305,7 @@ static int branch_next(n64rt_ctx_t *x, u32 pc, u32 *next)
     u32 insn;
     if (!insn_at(pc, &insn)) return 0;
     u32 op = insn >> 26, rs = (insn >> 21) & 31u, rt = (insn >> 16) & 31u;
-    s64 a = (s64)r64(x, rs), b = (s64)r64(x, rt);        /* (the VR4300 compares all 64 bits) */
+    s64 a = (s64)g64(x, rs), b = (s64)g64(x, rt);        /* (the VR4300 compares all 64 bits) */
     u32 rel = pc + 4u + ((u32)(s32)(s16)insn << 2);
     int take;
     switch (op) {
@@ -1355,258 +1415,6 @@ void n64rt_dump_threads(void)
 }
 
 /* ---- the exception handler (n64rt_exc.S, interrupts off) -------------------------- */
-/* ---- the 64-bit instructions ---------------------------------------------------------
- * The CPU is 32 bits wide: an N64 game's 64-bit instruction is a reserved one
- * here, and is done on its behalf. A register's upper half is kept beside it
- * from the 64-bit instruction that wrote it, and holds for as long as the
- * register's lower half is still what that left there; any other register is
- * the sign extension of its 32 bits, which is what a 32-bit instruction makes
- * of it on the N64. That covers what games do with them -- a long long
- * through its helper (ld, ddivu, mflo, dsll32, dsra32), a block moved eight
- * bytes at a time (ld, sd) -- at the price of a trap an instruction: for
- * the odd one, not for a loop a frame runs through. */
-static struct {
-    OSThread *th;
-    u32 hi[32], lo[32]; u8 v[32];
-    u32 mlo[2], mhi[2];             /* LO and HI of the last 64-bit multiply or divide: {lower, upper} */
-    u8 mv;                          /* they stand for this many instructions more */
-} s_w;
-static u32 s_w_count;
-static u64 r64(const n64rt_ctx_t *x, u32 r)
-{
-    u32 lo = x->g[r].l;
-    if (r == 0) return 0;
-    if (n64rt_cpu64) return (u64)x->g[r].h << 32 | lo;
-    if (s_w.th == n64rt_cur) {
-        if (s_w.v[r] && s_w.lo[r] == lo) return (u64)s_w.hi[r] << 32 | lo;
-        if (s_w.mv) {                               /* (an mflo / mfhi since: by the value it took) */
-            if (lo == s_w.mlo[0]) return (u64)s_w.mlo[1] << 32 | lo;
-            if (lo == s_w.mhi[0]) return (u64)s_w.mhi[1] << 32 | lo;
-        }
-    }
-    return (u64)(s64)(s32)lo;
-}
-static void w64(n64rt_ctx_t *x, u32 r, u64 v)
-{
-    if (!r) return;
-    x->g[r].l = (u32)v; x->g[r].h = (u32)(v >> 32);
-    if (n64rt_cpu64) return;
-    if (s_w.th != n64rt_cur) { memset(&s_w, 0, sizeof s_w); s_w.th = n64rt_cur; }
-    s_w.hi[r] = (u32)(v >> 32); s_w.lo[r] = (u32)v; s_w.v[r] = 1;
-}
-static int ram_addr(u32 a) { return (a >> 29) == 4u || (a >> 29) == 5u ? (a & 0x1FFFFFFFu) < 0x00800000u : 0; }
-static u64 rd64(u32 a) { const volatile u32 *p = (const volatile u32 *)(uintptr_t)(a & ~7u); return (u64)p[0] << 32 | p[1]; }
-static void wr64(u32 a, u64 v) { volatile u32 *p = (volatile u32 *)(uintptr_t)(a & ~7u); p[0] = (u32)(v >> 32); p[1] = (u32)v; }
-static u64 mulhu64(u64 a, u64 b)
-{
-    u64 al = (u32)a, ah = a >> 32, bl = (u32)b, bh = b >> 32;
-    u64 ll = al * bl, lh = al * bh, hl = ah * bl, hh = ah * bh;
-    u64 mid = (ll >> 32) + (u32)lh + (u32)hl;
-    return hh + (lh >> 32) + (hl >> 32) + (mid >> 32);
-}
-/* The FPU's 64-bit integers: the CPU's FPU is single precision with no .l
- * formats and no dmfc1 / dmtc1 (a double is a pair of registers, computed as
- * a float), so these are done here, as the reference model does them: a
- * 64-bit integer is the pair {odd, even}; a conversion from it rounds to
- * nearest even into a float (widened for a .d result); one to it rounds the
- * float by the instruction or FCR31 and saturates, NaN to the largest. */
-static u32 l2f(s64 v)
-{
-    if (v == 0) return 0;
-    u32 s = v < 0;
-    u64 m = s ? (u64)0 - (u64)v : (u64)v;
-    int e = 63;
-    while (!(m >> 63)) { m <<= 1; e--; }
-    u32 mant = (u32)(m >> 40);
-    u64 rest = m & 0xFFFFFFFFFFull;
-    if (rest > 0x8000000000ull || (rest == 0x8000000000ull && (mant & 1u))) { mant++; if (mant >> 24) { mant >>= 1; e++; } }
-    return s << 31 | (u32)(e + 127) << 23 | (mant & 0x7FFFFFu);
-}
-static s64 f2l(u32 b, u32 rm)                       /* rm: 0 nearest even, 1 to zero, 2 up, 3 down */
-{
-    u32 s = b >> 31, m = (b & 0x7FFFFFu) | 0x800000u;
-    int e = (int)((b >> 23) & 0xFFu);
-    if (e == 0xFF && (b & 0x7FFFFFu)) return 0x7FFFFFFFFFFFFFFFll;
-    if (e == 0) return 0;                            /* (below the normals: zero, as the FPU takes it) */
-    int sh = e - 150;                                /* the value is m * 2^sh */
-    if (sh >= 40) return s ? (s64)0x8000000000000000ull : 0x7FFFFFFFFFFFFFFFll;
-    if (sh >= 0) { u64 v = (u64)m << sh; return s ? -(s64)v : (s64)v; }
-    u32 r = (u32)-sh, ip = 0, nz = 1, gt = 0, eq = 0;
-    if (r < 26u) {
-        u32 rem = m & ((1u << r) - 1u), half = 1u << (r - 1u);
-        ip = r < 25u ? m >> r : 0u; nz = rem != 0; gt = rem > half; eq = rem == half;
-    }
-    if (rm == 0u) { if (gt || (eq && (ip & 1u))) ip++; }
-    else if (rm == 2u) { if (!s && nz) ip++; }
-    else if (rm == 3u) { if (s && nz) ip++; }
-    return s ? -(s64)ip : (s64)ip;
-}
-static u32 d2f(u32 lo, u32 hi)                      /* a double's bits as the FPU takes them: a float's */
-{
-    u32 s = hi & 0x80000000u;
-    s32 e = (s32)((hi >> 20) & 0x7FFu);
-    if (e == 0x7FF) return s | 0x7F800000u | ((hi & 0xFFFFFu) << 3) | (lo >> 29) | ((lo & 0x1FFFFFFFu) != 0);
-    e += 127 - 1023;
-    if (e <= 0) return s;
-    if (e >= 255) return s | 0x7F800000u;
-    return (s | ((u32)e << 23) | ((hi & 0xFFFFFu) << 3) | (lo >> 29)) + ((lo >> 28) & 1u);
-}
-static int emulate_fpu64(n64rt_ctx_t *x, u32 insn)
-{
-    u32 fmt = (insn >> 21) & 31u, rt = (insn >> 16) & 31u, fs = (insn >> 11) & 31u, fd = (insn >> 6) & 31u, fn = insn & 63u;
-    u32 *lo = &x->fpr[fs & ~1u], *hi = &x->fpr[fs | 1u];
-    if (fmt == 0x01u) { w64(x, rt, (u64)*hi << 32 | *lo); return 1; }                        /* dmfc1 */
-    if (fmt == 0x05u) { u64 v = r64(x, rt); *lo = (u32)v; *hi = (u32)(v >> 32); return 1; }  /* dmtc1 */
-    if (fmt == 0x15u) {                                                                      /* cvt.s.l, cvt.d.l */
-        u32 f = l2f((s64)((u64)*hi << 32 | *lo));
-        if (fn == 0x20u) { x->fpr[fd] = f; return 1; }
-        if (fn != 0x21u) return 0;
-        u32 e = (f >> 23) & 0xFFu, m = f & 0x7FFFFFu;
-        x->fpr[fd | 1u] = e == 0 ? f & 0x80000000u : (f & 0x80000000u) | ((e == 0xFFu ? 0x7FFu : e - 127u + 1023u) << 20) | (m >> 3);
-        x->fpr[fd & ~1u] = e == 0 ? 0 : m << 29;
-        return 1;
-    }
-    if ((fmt == 0x10u || fmt == 0x11u) && ((fn >= 0x08u && fn <= 0x0Bu) || fn == 0x25u)) {   /* round / trunc / ceil / floor / cvt .l */
-        u32 f = fmt == 0x11u ? d2f(*lo, *hi) : x->fpr[fs];
-        s64 v = f2l(f, fn == 0x25u ? x->fcsr & 3u : fn & 3u);
-        x->fpr[fd & ~1u] = (u32)v; x->fpr[fd | 1u] = (u32)((u64)v >> 32);
-        return 1;
-    }
-    return 0;
-}
-
-#ifdef N64RT_DEBUG
-#define RI_HIST 64u
-static u32 s_ri_pc[RI_HIST], s_ri_n[RI_HIST];
-void n64rt_ri_hist_log(void)
-{
-    u32 tot = 0, shown = 0;
-    for (u32 i = 0; i < RI_HIST; i++) tot += s_ri_n[i];
-    for (u32 k = 0; k < 12u; k++) {                  /* the twelve most used */
-        u32 b = RI_HIST;
-        for (u32 i = 0; i < RI_HIST; i++) if (s_ri_n[i] && (b == RI_HIST || s_ri_n[i] > s_ri_n[b])) b = i;
-        if (b == RI_HIST) break;
-        n64rt_log("n64rt:   done for the game at %08lx: %lu of %lu\n", (unsigned long)s_ri_pc[b], (unsigned long)s_ri_n[b], (unsigned long)tot);
-        s_ri_n[b] = 0; shown++;
-    }
-    for (u32 i = 0; i < RI_HIST; i++) { s_ri_n[i] = 0; s_ri_pc[i] = 0; }
-}
-#endif
-static int emulate_64(n64rt_ctx_t *x, u32 cause)
-{
-    u32 bd = cause >> 31, pc = x->epc + (bd ? 4u : 0u), next = pc + 4u;
-    u32 insn;
-    if ((pc >> 28) == 0x4u || !insn_at(pc, &insn)) return 0;    /* (the game's code only) */
-    u32 op = insn >> 26, rs = (insn >> 21) & 31u, rt = (insn >> 16) & 31u, rd = (insn >> 11) & 31u, sa = (insn >> 6) & 31u, fn = insn & 63u;
-    s32 imm = (s16)insn;
-    u32 ea = g32(x, rs) + (u32)imm;
-    if (bd && !branch_next(x, x->epc, &next)) return 0;
-    if (s_w.th != n64rt_cur) { memset(&s_w, 0, sizeof s_w); s_w.th = n64rt_cur; }
-    u8 mv = s_w.mv ? (u8)(s_w.mv - 1u) : 0u;
-    switch (op) {
-    case 0x37: if (!ram_addr(ea) || (ea & 7u)) return 0; w64(x, rt, rd64(ea)); break;                 /* ld */
-    case 0x3F: if (!ram_addr(ea) || (ea & 7u)) return 0; wr64(ea, r64(x, rt)); break;                 /* sd */
-    case 0x27: if (!ram_addr(ea) || (ea & 3u)) return 0; w64(x, rt, *(volatile u32 *)(uintptr_t)ea); break;   /* lwu */
-    case 0x1A: case 0x1B: case 0x2C: case 0x2D: {                                                      /* ldl ldr sdl sdr */
-        if (!ram_addr(ea)) return 0;
-        u32 n = ea & 7u;
-        u64 m = rd64(ea), r = r64(x, rt);
-        if (op == 0x1A) w64(x, rt, n ? ((r & ((1ull << (8u * n)) - 1ull)) | (m << (8u * n))) : m);
-        else if (op == 0x1B) w64(x, rt, n == 7u ? m : ((r & (~0ull << (8u * (n + 1u)))) | (m >> (8u * (7u - n)))));
-        else if (op == 0x2C) wr64(ea, n ? ((m & (~0ull << (8u * (8u - n)))) | (r >> (8u * n))) : r);
-        else wr64(ea, n == 7u ? r : ((m & ((1ull << (8u * (7u - n))) - 1ull)) | (r << (8u * (7u - n)))));
-        break;
-    }
-    case 0x11:
-        if (!emulate_fpu64(x, insn)) return 0;
-        /* The compiler's conversions between a 64-bit integer and a float (libultra's __ll_to_d, __f_to_ll ...) are two of
-         * these in a row -- dmtc1 / jr ra / cvt.d.l in its delay slot, or trunc.l.s / dmfc1 -- and some games call them
-         * a hundred times a field: the one behind this one, or the one in the delay slot of the `jr ra` behind it, is done
-         * on the same entry. */
-        if (!bd) {
-            u32 n1, n2;
-            const u32 ra = g32(x, 31);
-            if (insn_at(next, &n1)) {
-                if ((n1 >> 26) == 0x11u && emulate_fpu64(x, n1)) next += 4u;
-                else if (n1 == 0x03E00008u && insn_at(next + 4u, &n2) && (n2 >> 26) == 0x11u && emulate_fpu64(x, n2)) next = ra;
-            }
-        }
-        break;
-    case 0x18: case 0x19: w64(x, rt, r64(x, rs) + (u64)(s64)imm); break;                             /* daddi(u) */
-    /* (what the CPU hands over when an operand is not a 32-bit value) */
-    case 0x0A: w64(x, rt, (s64)r64(x, rs) < (s64)imm); break;                                        /* slti */
-    case 0x0B: w64(x, rt, r64(x, rs) < (u64)(s64)imm); break;                                        /* sltiu */
-    case 0x0D: w64(x, rt, r64(x, rs) | (u16)insn); break;                                            /* ori */
-    case 0x0E: w64(x, rt, r64(x, rs) ^ (u16)insn); break;                                            /* xori */
-    case 0x00: {
-        u64 a = r64(x, rs), b = r64(x, rt);
-        switch (fn) {
-        case 0x14: w64(x, rd, b << (g32(x, rs) & 63u)); break;                                       /* dsllv */
-        case 0x16: w64(x, rd, b >> (g32(x, rs) & 63u)); break;                                       /* dsrlv */
-        case 0x17: w64(x, rd, (u64)((s64)b >> (g32(x, rs) & 63u))); break;                           /* dsrav */
-        case 0x24: w64(x, rd, a & b); break;
-        case 0x25: w64(x, rd, a | b); break;
-        case 0x26: w64(x, rd, a ^ b); break;
-        case 0x27: w64(x, rd, ~(a | b)); break;
-        case 0x2A: w64(x, rd, (s64)a < (s64)b); break;                                               /* slt */
-        case 0x2B: w64(x, rd, a < b); break;                                                         /* sltu */
-        /* mthi, mtlo of a 64-bit value: kept here, the CPU's own being 32 bits
-         * (the other of the two is in the context as the CPU had it) */
-        case 0x11: if (!n64rt_cpu64) return 0; x->hi.l = (u32)a; x->hi.h = (u32)(a >> 32); x->soft = 1; break;
-        case 0x13: if (!n64rt_cpu64) return 0; x->lo.l = (u32)a; x->lo.h = (u32)(a >> 32); x->soft = 1; break;
-        case 0x10: if (!x->soft) return 0; w64(x, rd, (u64)x->hi.h << 32 | x->hi.l); mv = s_w.mv; break;   /* mfhi, mflo of the */
-        case 0x12: if (!x->soft) return 0; w64(x, rd, (u64)x->lo.h << 32 | x->lo.l); mv = s_w.mv; break;   /* runtime's HI and LO */
-        case 0x2C: case 0x2D: w64(x, rd, a + b); break;                                              /* dadd(u) */
-        case 0x2E: case 0x2F: w64(x, rd, a - b); break;                                              /* dsub(u) */
-        case 0x38: w64(x, rd, b << sa); break;                                                       /* dsll */
-        case 0x3A: w64(x, rd, b >> sa); break;                                                       /* dsrl */
-        case 0x3B: w64(x, rd, (u64)((s64)b >> sa)); break;                                           /* dsra */
-        case 0x3C: w64(x, rd, b << (sa + 32u)); break;                                               /* dsll32 */
-        case 0x3E: w64(x, rd, b >> (sa + 32u)); break;                                               /* dsrl32 */
-        case 0x3F: w64(x, rd, (u64)((s64)b >> (sa + 32u))); break;                                   /* dsra32 */
-        case 0x1C: case 0x1D: case 0x1E: case 0x1F: {                                                 /* dmult(u) ddiv(u) */
-            u64 lo = 0, hi = 0;
-            if (fn == 0x1D) { lo = a * b; hi = mulhu64(a, b); }
-            else if (fn == 0x1C) {
-                lo = a * b; hi = mulhu64(a, b);
-                if ((s64)a < 0) hi -= b;
-                if ((s64)b < 0) hi -= a;
-            } else if (b == 0) {                      /* (what the VR4300 leaves) */
-                lo = fn == 0x1E && (s64)a < 0 ? 1ull : ~0ull; hi = a;
-            } else {
-                if (fn == 0x1F) { lo = a / b; hi = a % b; }
-                else if (!(a == 0x8000000000000000ull && b == ~0ull)) { lo = (u64)((s64)a / (s64)b); hi = (u64)((s64)a % (s64)b); }
-                else { lo = a; hi = 0; }
-            }
-            x->lo.l = (u32)lo; x->lo.h = (u32)(lo >> 32); x->hi.l = (u32)hi; x->hi.h = (u32)(hi >> 32);
-            x->soft = n64rt_cpu64 && !n64rt_cpu_md;   /* (the exception path loads them -- with a CPU whose HI and LO are 32 bits,
-                                                       * the lower words, and tells it to trap mfhi / mflo) */
-            s_w.mlo[0] = (u32)lo; s_w.mlo[1] = (u32)(lo >> 32); s_w.mhi[0] = (u32)hi; s_w.mhi[1] = (u32)(hi >> 32);
-            mv = 12;
-            break;
-        }
-        default: return 0;
-        }
-        break;
-    }
-    default: return 0;
-    }
-    s_w.mv = mv;
-    x->epc = next;
-#ifdef N64RT_DEBUG
-    {   /* a histogram of where the instructions done for the game are (n64rt_ri_hist_log) */
-        u32 i = 0;
-        while (i < RI_HIST && s_ri_pc[i] != pc && s_ri_n[i]) i++;
-        if (i < RI_HIST) { s_ri_pc[i] = pc; s_ri_n[i]++; }
-    }
-    if (++s_w_count <= 6u || (s_w_count & (s_w_count - 1u)) == 0u)
-        n64rt_log("n64rt: a 64-bit instruction (%08lx at %08lx), done for the game: %lu so far\n", (unsigned long)insn, (unsigned long)pc, (unsigned long)s_w_count);
-#else
-    s_w_count++;
-#endif
-    return 1;
-}
-
 static const char *const s_exc_name[32] = {
     "Int", "Mod", "TLBL", "TLBS", "AdEL", "AdES", "IBE", "DBE", "Sys", "Bp", "RI", "CpU", "Ov", "Tr",
 };
@@ -1649,10 +1457,6 @@ void n64rt_exception(void)
         /* a page the game mapped, entered in the CPU's tables: the instruction again */
     } else if (code >= 2 && code <= 5 && emulate_mapped(x, cause)) {
         /* a page the game mapped (osMapTLB) */
-    } else if (code == 10 && s_probe) {
-        s_probe = 2; x->epc += 4;                     /* the probe's instruction: this CPU has none */
-    } else if (code == 10 && emulate_64(x, cause)) {
-        /* a 64-bit instruction */
     } else {
         u32 badv; __asm__ volatile("mfc0 %0, $8" : "=r"(badv));
         u32 epc = x->epc + ((cause >> 31) ? 4u : 0u);
@@ -1683,6 +1487,8 @@ void n64rt_exception(void)
  * ctx.epc; the game's registers are the context's. */
 /* (4 KiB aligned: n64rt_exc.S's fast path reaches every field of it from %hi(n64rt_mon_ctx) alone) */
 n64rt_ctx_t n64rt_mon_ctx __attribute__((aligned(4096)));
+/* the game's PC when the monitor was entered (the debug graph's sample, n64rt_io.c) */
+u32 n64rt_mon_pc(void) { return n64rt_mon_ctx.epc; }
 /* The fast path (n64rt_exc.S, exception_entry): the game's plain lw / sw of a register that is a copy of another
  * word -- the SP's and the DPC's (the RSP hardware's at 0x2000_0000), PI_DRAM_ADDR, PI_CART_ADDR and the PI's
  * domain registers, the RI's (the runtime's own tables) -- done in the entry itself with $k0 and $k1 only, nothing
@@ -1736,6 +1542,61 @@ static int own_tlb_call(n64rt_ctx_t *x)
     x->epc = x->g[31].l;
     return 1;
 }
+/* An exception that nothing here does for the game -- a Reserved Instruction, or an address error at an address of a device the
+ * runtime could not take (an unaligned access) -- is the VR4300's: the game's own handler runs, with EPC (the branch's, with BD,
+ * in a delay slot), Cause.ExcCode, Status.EXL and the vector 0x8000_0180, as tlb_deliver does for a translation fault; an address
+ * error also gives BadVAddr and Context's BadVPN2 the address. (The core sends every Reserved Instruction of the game's code to
+ * the monitor level -- the instructions it lacks are the runtime's to do -- and the accesses to addresses of the RCP's registers.) */
+static void exc_deliver(n64rt_ctx_t *x, u32 code, u32 bd)
+{
+    u32 cause;
+    CP0_GET(13, cause);
+    cause = (cause & ~0x7Cu) | code << 2;
+    if (!(x->status & 2u)) { cause = (cause & 0x7FFFFFFFu) | bd << 31; CP0_SET(14, x->epc); }
+    CP0_SET(13, cause);
+    if (code == 4u || code == 5u) {
+        u32 insn, ctxt;
+        const u32 pc = x->epc + (bd ? 4u : 0u);
+        if (insn_at(pc, &insn)) {
+            const u32 badv = g32(x, (insn >> 21) & 31u) + (u32)(s32)(s16)insn;
+            CP0_GET(4, ctxt);
+            CP0_SET(8, badv);
+            CP0_SET(4, (ctxt & 0xFF800000u) | ((badv >> 13) << 4));
+        }
+    }
+    x->status |= 2u;                                    /* (EXL; the eret to the vector clears ERL) */
+    x->epc = 0x80000180u;
+}
+/* LLD and SCD, which the CPU does not have (a Reserved Instruction): an open-source libdragon's rand() and its entropy pool (run by the global
+ * constructors before main) make their 64-bit state's update a loop of `lld`, the new value, `scd`. They are done here on the game's behalf, the
+ * pair as a compare-and-swap: LLD remembers the doubleword's address and value, and SCD stores (and tells 1) when that is still the address and
+ * the doubleword still has the value, else leaves it and tells 0; any SCD ends the link. The console's link is a bit that an ERET clears, which here
+ * would be every return from this very entry; the value says the same for all that a program on one CPU can tell (a doubleword that was written and
+ * written back to what it was between the two is the one difference). The address is the game's own KSEG0 or KSEG1 one inside its RDRAM, aligned;
+ * anything else (an address error, a mapped page) is left as a Reserved Instruction. */
+static u32 s_lld_addr; static u64 s_lld_val; static int s_lld_on;
+static int emulate_lld_scd(n64rt_ctx_t *x, u32 bd)
+{
+    u32 pc = x->epc + (bd ? 4u : 0u), next = pc + 4u, insn;
+    if (!insn_at(pc, &insn)) return 0;
+    const u32 op = insn >> 26, rt = (insn >> 16) & 31u;
+    if (op != 0x34u && op != 0x3Cu) return 0;                   /* lld, scd */
+    const u32 ea = g32(x, (insn >> 21) & 31u) + (u32)(s32)(s16)insn;
+    if ((ea & 7u) || ((ea >> 29) != 4u && (ea >> 29) != 5u) || (ea & 0x1FFFFFFFu) + 8u > n64rt_game->mem_size) return 0;
+    if (bd && !branch_next(x, x->epc, &next)) return 0;         /* (in a delay slot: through the branch) */
+    volatile u64 *p = (volatile u64 *)(uintptr_t)ea;
+    if (op == 0x34u) {
+        s_lld_val = *p; s_lld_addr = ea; s_lld_on = 1;
+        gset64(x, rt, s_lld_val);
+    } else {
+        const int ok = s_lld_on && s_lld_addr == ea && *p == s_lld_val;
+        if (ok) *p = g64(x, rt);
+        s_lld_on = 0;
+        gset(x, rt, ok ? 1u : 0u);
+    }
+    x->epc = next;
+    return 1;
+}
 void n64rt_mon_exception(void)
 {
     n64rt_ctx_t *x = &n64rt_mon_ctx;
@@ -1757,17 +1618,17 @@ void n64rt_mon_exception(void)
         /* a page the game mapped, entered in the CPU's tables (the instruction again), or the exception for the game's handler */
     } else if (code >= 2 && code <= 5 && emulate_mapped(x, cause)) {
         /* a page the game mapped (osMapTLB) */
-    } else if (code == 10 && s_probe) {
-        s_probe = 2; x->epc += 4;
     } else if (code == 10 && n64rt_tlbi && tlb_insn(x, (int)bd)) {
         /* the game's own tlbwi / tlbwr / tlbr / tlbp */
     } else if (code == 10 && !bd && own_tlb_call(x)) {
         /* osMapTLB / osUnmapTLB / osUnmapTLBAll, the runtime's (n64rt_boot.c: a core that does not take the TLB instructions) */
-    } else if (code == 10 && emulate_64(x, cause)) {
-        /* a 64-bit instruction */
+    } else if (code == 10 && emulate_lld_scd(x, bd)) {
+        /* the game's lld or scd */
+    } else if (code == 10 || code == 4 || code == 5) {
+        exc_deliver(x, code, bd);
     } else {
-        u32 epc = x->epc + (bd ? 4u : 0u);
-        u32 insn = (epc >> 28) == 0x8u || (epc >> 28) == 0x4u ? *(volatile u32 *)(uintptr_t)epc : 0;
+        u32 epc = x->epc + (bd ? 4u : 0u), insn;
+        if (!insn_at(epc, &insn)) insn = 0;
 #ifdef N64RT_DEBUG
         {   u32 cs, st, ep;
             __asm__ volatile("mfc0 %0, $13" : "=r"(cs)); __asm__ volatile("mfc0 %0, $12" : "=r"(st)); __asm__ volatile("mfc0 %0, $14" : "=r"(ep));
@@ -1800,6 +1661,16 @@ void n64rt_mon_dump(void)
 #endif
 #endif
 
+/* The CPU's Count after a wait in the GameShark picker, put back by the wait (cycles of the SoC's uptime, which Count counts at s_count_q8 / 512 each): the game starts with the age a console that did not
+ * wait would have. Only called when the picker ran. */
+void n64rt_os_count_rewind(u64 cycles)
+{
+    const u32 d = (u32)((cycles * s_count_q8) >> 9);
+    u32 c;
+    __asm__ volatile("mfc0 %0, $9" : "=r"(c));
+    __asm__ volatile("mtc0 %0, $9\n\tnop\n\tnop" :: "r"(c - d));
+}
+
 /* ---- start: the boot "thread" becomes the game's first ----------------------------- */
 void n64rt_os_init(void)
 {
@@ -1818,28 +1689,18 @@ void n64rt_os_init(void)
     s_boot.state = OS_STATE_RUNNING;
     s_boot.id = -1;
     n64rt_cur = &s_boot;
-    /* which CPU: a 64-bit instruction runs, or traps (the exception path
-     * saves and restores the registers' upper halves only on the first) */
-    static u64 s_probe_mem __attribute__((aligned(8)));
-    s_probe = 1;
-    __asm__ volatile(".set push\n.set mips3\nld $2, 0(%0)\n.set pop" : : "r"(&s_probe_mem) : "$2");
-    n64rt_cpu64 = s_probe == 1;
-    s_probe = 0;
-    if (n64rt_cpu64) {                              /* (which 64-bit levels: COP0 7's top bits, 0 on a core before them) */
-        u32 m; __asm__ volatile("mfc0 %0, $7" : "=r"(m));
-        n64rt_cpu_alu = m >> 31 & 1u; n64rt_cpu_sh = m >> 30 & 1u; n64rt_cpu_md = m >> 29 & 1u;
-    }
-    /* and its translation tables: COP0 23 reads their mark, or 0 */
+    /* the CPU's translation tables: COP0 23 reads their mark, or 0 */
     {
         u32 v;
         __asm__ volatile("mfc0 %0, $23" : "=r"(v));
         n64rt_tlbram = (v & ~9u) == 0x54420000u;
+        n64rt_tlbreal = (v >> 8) == 0x544C42u && (v & 2u);
         n64rt_tlbi_init();
         tr_flush();
     }
 #ifdef N64RT_DEBUG
-    n64rt_log("n64rt: the CPU %s the 64-bit integers (alu %lu, shifts %lu, dmult %lu), %s translation tables\n", n64rt_cpu64 ? "has" : "is without",
-              (unsigned long)n64rt_cpu_alu, (unsigned long)n64rt_cpu_sh, (unsigned long)n64rt_cpu_md, n64rt_tlbram ? "has" : "no");
+    n64rt_log("n64rt: the CPU %s translation tables\n", n64rt_tlbram ? "has" : "has no");
+    if (n64rt_tlbreal) n64rt_log("n64rt: the CPU has the VR4300's own TLB\n");
     if (s_count_q8 < 250u || s_count_q8 > 262u)
         n64rt_log("n64rt: the CPU's clock is %lu.%02lu times the SoC's\n", (unsigned long)(s_count_q8 >> 8), (unsigned long)(((s_count_q8 & 255u) * 100u) >> 8));
 #endif
@@ -1860,14 +1721,17 @@ void n64rt_os_start(u32 entry, u32 sp)
     n64rt_cur = &s_main;
 #ifdef N64RT_OWN
     /* the game starts as IPL3 leaves it: CU0, CU1, FR, interrupts off; the monitor is
-     * woken by what the hardware sees (n64rt_resume sets MCTL.GAME on its way) */
-    CTX(&s_main)->status = 0x34000002u;
+     * woken by what the hardware sees (n64rt_resume sets MCTL.GAME on its way, and erets from ERL: the runtime's code
+     * up to the eret must not be in the game's view, where 0x2000_0000 - 0x4FFF_FFFF are its mapped addresses) */
+    CTX(&s_main)->status = 0x34000004u;
     {   /* (the MI in hardware, if the core has it: then the SP and DP wake-ups the monitor needed only for the MI's line are not) */
         extern void n64rt_mi_init(void); extern u32 n64rt_mi_hw(void), n64rt_vi_hw(void), n64rt_ai_hw(void), n64rt_si_hw(void);
         extern void n64rt_vi_hw_event(void);
         n64rt_mi_init();
         monitor_pend_write(0x1Fu);
-        monitor_mask_write((n64rt_mi_hw() ? (n64rt_ai_hw() ? 0xEu : 0x6u) : 0xFu) | (n64rt_si_hw() ? 0x10u : 0u));   /* (the SI in hardware: the PIF's commands wake the monitor) */
+        monitor_mask_write((n64rt_mi_hw() ? (n64rt_ai_hw() ? 0xEu : 0x6u) : 0xFu) | (n64rt_si_hw() ? 0x10u : 0u)   /* (the SI in hardware: the PIF's commands wake the monitor) */
+                           | (n64rt_mi_hw() && n64rt_vi_hw() && n64rt_ai_hw() && n64rt_si_hw() ? 0x20u : 0u));   /* (and the Pocket's save states: n64rt_state.c) */
+        if (!(n64rt_mi_hw() && n64rt_vi_hw() && n64rt_ai_hw() && n64rt_si_hw())) apf_bridge_savestate_write(0);
         /* (the VI in hardware, if the core has it: MONITOR.CTL bit 3, with the scan-out's window and size from the registers'
          * reset values; the field's wake-up is then the registers' change) */
         monitor_ctl_write((n64rt_mi_hw() ? (n64rt_vi_hw() ? 13u : 5u) : 1u) | (n64rt_ai_hw() ? 16u : 0u));
@@ -1875,6 +1739,9 @@ void n64rt_os_start(u32 entry, u32 sp)
         /* (the AI in hardware: MONITOR.CTL bit 4, the resampler at its default rate; AI_DACRATE's write wakes the monitor) */
         if (n64rt_ai_hw()) { extern void n64rt_ai_hw_reset(void); n64rt_ai_hw_reset(); }
     }
+#endif
+#ifdef N64RT_RESTART_FP
+    n64rt_restart_fp();
 #endif
     n64rt_resume();
 }

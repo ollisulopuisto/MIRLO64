@@ -211,18 +211,11 @@ module core_top (
     //   [ 7: 0] ltrig
     //   [15: 8] rtrig
     //
-    input wire [31:0] cont1_key,
-    input wire [31:0] cont2_key,
-    input wire [31:0] cont3_key,
-    input wire [31:0] cont4_key,
-    input wire [31:0] cont1_joy,
-    input wire [31:0] cont2_joy,
-    input wire [31:0] cont3_joy,
-    input wire [31:0] cont4_joy,
-    input wire [15:0] cont1_trig,
-    input wire [15:0] cont2_trig,
-    input wire [15:0] cont3_trig,
-    input wire [15:0] cont4_trig,
+    // the pads, a word at a time (io_pad_controller.v): into the RAM that mirlo_regs.sv reads them from, by clk_74a:
+    // 0..3 CONT1..4_KEY, 4..7 CONT1..4_JOY, 8..11 CONT1..4_TRIG
+    input wire        pad_we,
+    input wire [3:0]  pad_wa,
+    input wire [31:0] pad_wd,
 
     input  wire altera_reserved_tck,
     input  wire altera_reserved_tdi,
@@ -250,19 +243,50 @@ module core_top (
   wire        gb_on, gb_a_dir, gb_a_oe, gb_d_dir, gb_d_oe, gb_phi, gb_wr_n, gb_rd_n, gb_cs_n;
   wire [15:0] gb_a;
   wire [7:0]  gb_d_o;
-  assign cart_tran_bank3         = gb_a_oe ? gb_a[7:0] : 8'hzz;
-  assign cart_tran_bank3_dir     = gb_a_dir;
-  assign cart_tran_bank2         = gb_a_oe ? gb_a[15:8] : 8'hzz;
-  assign cart_tran_bank2_dir     = gb_a_dir;
-  assign cart_tran_bank1         = gb_d_oe ? gb_d_o : 8'hzz;
-  assign cart_tran_bank1_dir     = gb_d_dir;
-  assign cart_tran_bank0         = {gb_phi, gb_wr_n, gb_rd_n, gb_cs_n};
-  assign cart_tran_bank0_dir     = 1'b1;
-  assign cart_tran_pin30         = 1'b0;
-  assign cart_tran_pin30_dir     = gb_on ? 1'b0 : 1'bz;   // (off: as the template leaves it)
-  assign cart_pin30_pwroff_reset = gb_on;
-  assign cart_tran_pin31         = 1'bz;
-  assign cart_tran_pin31_dir     = 1'b0;
+  //
+  // The Analogizer's adapter takes the port instead (docs/analogizer.md) when `an_own` says so (the runtime's decision, at the core's start: a
+  // Game Boy cartridge's header is there or it is not); banks 1-3 are then the video DAC's, driven by rtl/analogizer/an_out.sv, with the
+  // DAC's clock on bank 1's bit 5. Bank 0 and the pins 30 and 31 are the SNAC port's: idle (high, the cartridge's lines) unless the runtime
+  // turns the Joybus on (`sn_en`, rtl/analogizer/an_snac_pif.sv: N64 controllers on the four ports), when the four data lines -- pin 30 (port 1),
+  // pin 31 (port 2), bank 0's bits 4 (port 3) and 7 (port 4) -- are each pulled low (driven 0) or let go (an input; the 1 kOhm pull-ups on the
+  // harness raise them). Nothing is ever driven high but the other bits of bank 0 during a low pulse of one of its lines (bank 0 has one
+  // direction for all its bits): docs/analogizer.md, "The SNAC port as the console's PIF".
+  wire        an_own_soc;
+`ifdef MIRLO_NO_ANALOGIZER
+  wire        an_own = 1'b0;            // (fork) no adapter in this build: the port is the Game Boy cartridge's
+`else
+  wire        an_own = an_own_soc;
+`endif
+  wire [2:0]  an_mode;
+  wire [7:0]  an_bank3, an_bank2;
+  wire [4:0]  an_bank1_b;
+  wire        an_vid_woven_s;         // (the scan-out's, clk_vid)
+  logic       an_vid_woven;
+  always_ff @(posedge clk_vid) an_vid_woven <= an_vid_woven_s;
+  // the settings are the SoC's (clk_sys) and hardly ever change: two flip-flops into the video clock
+  logic [2:0] an_mode_s1, an_mode_s2;
+  always_ff @(posedge clk_vid) begin an_mode_s1 <= an_mode; an_mode_s2 <= an_mode_s1; end
+  wire        an_en = an_own && an_mode != 3'd0;      // (the adapter drives banks 1-3; sys-side level: it changes with the settings only)
+  wire        sn_en;                                  // the Joybus has the SNAC pins (it needs `an_own`)
+  wire        sn_p30_dir, sn_p30_oe, sn_p31_dir, sn_p31_oe, sn_b0_dir, sn_b0_oe;
+  wire  [3:0] sn_b0_o;
+  assign cart_tran_bank3         = an_own ? (an_en ? an_bank3 : 8'hzz) : gb_a_oe ? gb_a[7:0] : 8'hzz;
+  assign cart_tran_bank3_dir     = an_own ? an_en : gb_a_dir;
+  assign cart_tran_bank2         = an_own ? (an_en ? an_bank2 : 8'hzz) : gb_a_oe ? gb_a[15:8] : 8'hzz;
+  assign cart_tran_bank2_dir     = an_own ? an_en : gb_a_dir;
+  assign cart_tran_bank1         = an_own ? (an_en ? {2'b00, clk_vid_90deg, an_bank1_b} : 8'hzz) : gb_d_oe ? gb_d_o : 8'hzz;
+  assign cart_tran_bank1_dir     = an_own ? an_en : gb_d_dir;
+  // bank 0: the cartridge's PHI, /WR, /RD and /CS (idle high), or the Joybus's: released (an input) but for a low pulse of port 3 or 4, when
+  // the bank is an output with the pulsed bit 0 and the others 1 (sn_b0_o)
+  assign cart_tran_bank0         = sn_en ? (sn_b0_oe ? sn_b0_o : 4'bzzzz) : {gb_phi, gb_wr_n, gb_rd_n, gb_cs_n};
+  assign cart_tran_bank0_dir     = sn_en ? sn_b0_dir : 1'b1;
+  // pin 30: /RES of a cartridge, or port 1 (its data pin is 0 and only its direction and driver come and go: open drain)
+  assign cart_tran_pin30         = sn_en ? (sn_p30_oe ? 1'b0 : 1'bz) : 1'b0;
+  assign cart_tran_pin30_dir     = sn_en ? sn_p30_dir : gb_on ? 1'b0 : 1'bz;   // (off: as the template leaves it)
+  assign cart_pin30_pwroff_reset = an_own ? (an_en || sn_en) : gb_on;           // (the clamp that holds pin 30 low is released for the Joybus)
+  // pin 31: VIN of a cartridge (never driven), or port 2
+  assign cart_tran_pin31         = sn_en && sn_p31_oe ? 1'b0 : 1'bz;
+  assign cart_tran_pin31_dir     = sn_en ? sn_p31_dir : 1'b0;
 
   // link port is input only
   assign port_tran_so            = 1'bz;
@@ -405,7 +429,53 @@ module core_top (
   wire savestate_load_ok;
   wire savestate_load_err;
 
+  // Sleep and Memories: the Pocket's save states (docs/mips.md, "Save states"). The state is one block of the SDRAM that
+  // the runtime writes and reads (lang/n64rt/n64rt_state.c): at the bridge's 0x0630_0000 -- the SDRAM's 0x0230_0000, above
+  // the last byte of a ROM of 64 MiB, which the bridge reads and writes there as it is (rtl/soc/mirlo_mips.sv) -- and of
+  // a fixed size. A start or a load (core_bridge_cmd holds it until its ack, and then polls the result) is acknowledged
+  // at once and is busy from then on; it turns a toggle the SoC takes into its own clock (mirlo_regs.sv: it wakes the
+  // runtime), and the runtime's answer comes back as the turn of another, with its outcome (ss_err) settled before it.
+  // A save is ready to be read out, and a load done, when the runtime has answered; the Pocket copies a state in before
+  // it asks for its load. Whether the core takes a state at all (SUPPORTED) is the runtime's to say.
+  localparam [31:0] SS_ADDR = 32'h0630_0000;
+  localparam [31:0] SS_SIZE = 32'h00A0_0000;            // (the most a state can be, and a load may be: layout.h LAYOUT_STATE_BYTES)
+  wire ss_done_t, ss_err, ss_sup;
+    reg  ss_save_t = 0, ss_load_t = 0, ss_ack = 0, ss_st_d = 0, ss_ld_d = 0, ss_op = 0, ss_busy = 0;
+  reg  ss_st_ok = 0, ss_st_err = 0, ss_ld_ok = 0, ss_ld_err = 0, ss_sup_s1 = 0, ss_sup_s2 = 0;
+  reg  [2:0] ss_done_s = 0;
+  always @(posedge clk_74a) begin
+    ss_st_d <= savestate_start;
+    ss_ld_d <= savestate_load;
+    ss_done_s <= {ss_done_s[1:0], ss_done_t};
+    ss_sup_s1 <= ss_sup;
+    ss_sup_s2 <= ss_sup_s1;
+    ss_ack <= 0;
+    if (savestate_start && !ss_st_d) begin
+      ss_save_t <= ~ss_save_t; ss_op <= 0; ss_busy <= 1; ss_st_ok <= 0; ss_st_err <= 0; ss_ack <= 1;
+    end
+    if (savestate_load && !ss_ld_d) begin
+      ss_load_t <= ~ss_load_t; ss_op <= 1; ss_busy <= 1; ss_ld_ok <= 0; ss_ld_err <= 0; ss_ack <= 1;
+    end
+    if (ss_done_s[2] != ss_done_s[1] && ss_busy) begin
+      ss_busy <= 0;
+      if (ss_op) begin ss_ld_ok <= !ss_err; ss_ld_err <= ss_err; end
+      else begin ss_st_ok <= !ss_err; ss_st_err <= ss_err; end
+    end
+  end
+  assign savestate_supported   = ss_sup_s2;
+  assign savestate_addr        = SS_ADDR;
+  assign savestate_maxloadsize = SS_SIZE;
+  assign savestate_start_ack   = ss_ack;
+  assign savestate_start_busy  = ss_busy && !ss_op;
+  assign savestate_start_ok    = ss_st_ok;
+  assign savestate_start_err   = ss_st_err;
+  assign savestate_load_ack    = ss_ack;
+  assign savestate_load_busy   = ss_busy && ss_op;
+  assign savestate_load_ok     = ss_ld_ok;
+  assign savestate_load_err    = ss_ld_err;
+
   wire osnotify_inmenu;
+  wire osnotify_docked;
 
   // bridge target commands
   // synchronous to clk_74a
@@ -494,6 +564,7 @@ module core_top (
       .savestate_load_err (savestate_load_err),
 
       .osnotify_inmenu(osnotify_inmenu),
+      .osnotify_docked(osnotify_docked),
 
       .target_dataslot_read    (target_dataslot_read),
       .target_dataslot_write   (target_dataslot_write),
@@ -532,6 +603,8 @@ module core_top (
   wire [5:0] interact_rd_addr;
   wire [5:0] interact_wr_addr;
 
+  wire [31:0] soc_interact_q;
+  // word 22 (Screen Size) is the Pocket's own: the SoC does not hold it, so its read comes from here (the registered address, as the SoC's q is)
   wire [31:0] interact_q;
 
   wire [31:0] interact_read_data;
@@ -584,7 +657,8 @@ module core_top (
 
     interact_q_rd <= 0;
 
-    if (interact_addr != prev_interact_addr) begin
+    // FORK: also on every read request: a read of the address the bus is already at (e.g. right after a write to it) got no answer
+    if (interact_addr != prev_interact_addr || interact_rd) begin
       // A cycle after we receive a new address, send the read data
       interact_q_rd <= 1;
     end
@@ -767,6 +841,9 @@ module core_top (
 
   wire [31:0] apf_bridge_data_offset;
   wire [31:0] apf_bridge_length;
+  // The state's size, in MiB, is what the runtime has written to APF_BRIDGE.TRANSFER_LENGTH (bits 23:20) -- a register that nothing
+  // else uses while a state is made; it settles long before the done toggle reaches here, as ss_err does. The Pocket reads that much.
+  assign savestate_size        = {8'd0, apf_bridge_length[23:20], 20'd0};
   wire [15:0] apf_bridge_slot_id;
 
   reg [2:0] apf_bridge_request_counter = 0;
@@ -891,6 +968,7 @@ module core_top (
   wire [1:0] apf_master_bte;
   wire [2:0] apf_master_cti;
   wire apf_master_cyc;
+  wire apf_master_pending;
   wire [31:0] apf_master_data_read;
   wire [31:0] apf_master_data_write;
   wire apf_master_err;
@@ -919,7 +997,7 @@ module core_top (
   end
 
   // the SoC (rtl/soc/mirlo_mips.sv)
-  mirlo_mips soc (
+  mirlo_mips #(.AI_LP(1'b1)) soc (
       .clk_sys(clk_sys),
       .clk_cpu(clk_cpu),
       .clk_sys2x(clk_mem),
@@ -954,28 +1032,25 @@ module core_top (
       .apf_bridge_host_reset_n(reset_n_s),
       .apf_bridge_host_loaded(host_loaded_s2),
 
+      .apf_ss_save_t(ss_save_t),
+      .apf_ss_load_t(ss_load_t),
+      .apf_ss_done_t(ss_done_t),
+      .apf_ss_err(ss_err),
+      .apf_ss_sup(ss_sup),
+
       .apf_id_chip_id(chip_id),
 
-      .apf_input_cont1_key (cont1_key),
-      .apf_input_cont1_joy (cont1_joy),
-      .apf_input_cont1_trig(cont1_trig),
-
-      .apf_input_cont2_key (cont2_key),
-      .apf_input_cont2_joy (cont2_joy),
-      .apf_input_cont2_trig(cont2_trig),
-
-      .apf_input_cont3_key (cont3_key),
-      .apf_input_cont3_joy (cont3_joy),
-      .apf_input_cont3_trig(cont3_trig),
-
-      .apf_input_cont4_key (cont4_key),
-      .apf_input_cont4_joy (cont4_joy),
-      .apf_input_cont4_trig(cont4_trig),
+      .apf_pad_clk(clk_74a),
+      .apf_pad_we(pad_we),
+      .apf_pad_wa(pad_wa),
+      .apf_pad_wd(pad_wd),
 
       .apf_interact_address(interact_addr),
       .apf_interact_data(interact_data),
-      .apf_interact_q(interact_q),
-      .apf_interact_wr(interact_wr),
+      .apf_interact_q(soc_interact_q),
+      // Word 22 is the Pocket-only Screen Size; the rest is the SoC's (tools/test_interact_routing.py).
+      .apf_interact_wr(interact_wr && (interact_addr != 6'd22)),
+      .video_x(video_x), .video_y(video_y), .video_w(video_w), .video_h(video_h), .video_woven(video_woven), .video_ann(video_ann),
 
       .apf_rtc_date_bcd(rtc_date_bcd_s),
       .apf_rtc_time_bcd(rtc_time_bcd_s),
@@ -998,6 +1073,7 @@ module core_top (
       .wishbone_master_bte(apf_master_bte),
       .wishbone_master_cti(apf_master_cti),
       .wishbone_master_cyc(apf_master_cyc),
+      .wishbone_master_pending(apf_master_pending),
       .wishbone_master_dat_r(apf_master_data_read),
       .wishbone_master_dat_w(apf_master_data_write),
       .wishbone_master_err(apf_master_err),
@@ -1012,6 +1088,8 @@ module core_top (
       .vga_vsync(vsync),
       .vga_de(de),
       .vga_skip(skip),
+      .vga_woven(an_vid_woven_s),
+      .an_mode(an_mode), .an_own(an_own_soc),
 
       .use_jtag(use_jtag_s),
 
@@ -1028,6 +1106,11 @@ module core_top (
       // the Game Boy cartridge slot (MIRLO_GB_CART)
       .gb_on(gb_on), .gb_a_dir(gb_a_dir), .gb_a_oe(gb_a_oe), .gb_a(gb_a), .gb_d_o(gb_d_o), .gb_d_dir(gb_d_dir),
       .gb_d_oe(gb_d_oe), .gb_d_i(cart_tran_bank1), .gb_phi(gb_phi), .gb_wr_n(gb_wr_n), .gb_rd_n(gb_rd_n), .gb_cs_n(gb_cs_n),
+
+      // the SNAC port's four Joybus wires: pin 30, pin 31, bank 0 bits 4 and 7
+      .sn_en(sn_en), .sn_p30_dir(sn_p30_dir), .sn_p30_oe(sn_p30_oe), .sn_p31_dir(sn_p31_dir), .sn_p31_oe(sn_p31_oe),
+      .sn_b0_dir(sn_b0_dir), .sn_b0_oe(sn_b0_oe), .sn_b0_o(sn_b0_o),
+      .sn_dq({cart_tran_bank0[7], cart_tran_bank0[4], cart_tran_pin31, cart_tran_pin30}),
 
       .sdram_a(dram_a),
       .sdram_ba(dram_ba),
@@ -1084,6 +1167,7 @@ module core_top (
       .bte(apf_master_bte),
       .cti(apf_master_cti),
       .cyc(apf_master_cyc),
+      .pending(apf_master_pending),
       .data_write(apf_master_data_write),
       .data_read(apf_master_data_read),
       .sel(apf_master_sel),
@@ -1101,38 +1185,54 @@ module core_top (
   wire de;
   wire skip;
   wire [23:0] rgb888;                   // the scan-out's 8:8:8 (rtl/soc/n64_video.sv)
+  wire [9:0] video_x, video_y, video_w, video_h;
+  wire video_woven, video_ann;
 
-  reg [23:0] rgb_delay = 0;
-
-  reg de_delay = 0;
-  reg de_delay2 = 0;
-  reg vs_delay = 0;
-  reg hs_delay = 0;
-  reg skip_delay = 0;
-
-  always @(posedge clk_vid) begin
-    rgb_delay <= rgb888;
-
-    de_delay  <= de; // period when rgb_delay is valid
-    de_delay2 <= de_delay;
-    vs_delay  <= vsync;
-    hs_delay  <= hsync;
-    skip_delay <= skip;
+  // Pocket-only setting at bridge 0x10000158 (interact word 22).
+  reg [2:0] screen_mode = 0;
+  // the Pocket reads word 22 back too: the SoC does not hold it, so its read comes from here (the registered address, as the SoC's q is)
+  assign interact_q = prev_interact_addr == 6'd22 ? {29'd0, screen_mode} : soc_interact_q;
+  (* async_reg = "true" *) reg [1:0] video_reset_sync = 2'b11;
+  always @(posedge clk_vid) video_reset_sync <= {video_reset_sync[0], reset};
+  always @(posedge clk_sys) begin
+    if (reset) screen_mode <= 0;
+    else if (interact_wr && interact_addr == 6'd22)
+      screen_mode <= interact_data[2:0];
   end
-
-  reg [3:0] de_counter = 0;
 
   assign video_rgb_clock = clk_vid;
   assign video_rgb_clock_90 = clk_vid_90deg;
-  // Outside DE: the scan-out's word for the Pocket -- after a line's DE the scaler slot of the next frame on rgb[14:13]
-  // (rtl/soc/n64_video.sv) -- else 0.
-  assign video_rgb = de_delay ? rgb_delay : {9'd0, rgb_delay[14:13], 13'd0};
-  // DE exactly where the (one-cycle-delayed) pixels are: 640 a line, the N64 VI's
-  // own line (rtl/soc/n64_video.sv), on the 25 MHz pixel clock: a woven frame's pixel a clock, any other's two (the second skipped).
-  assign video_de = de_delay;
-  assign video_skip = skip_delay;
-  assign video_vs = vs_delay;
-  assign video_hs = hs_delay;
+  // Screen Size (fork): the scan-out's stream cut to the preset the setting asks for, and the preset announced -- pocket_frame.sv
+  pocket_frame video_output (
+      .clk_vid(clk_vid), .rst_vid(video_reset_sync[1]),
+      .screen_mode(screen_mode), .docked(osnotify_docked),
+      .pic_x(video_x), .pic_y(video_y), .pic_w(video_w), .pic_h(video_h),
+      .woven(video_woven), .ann(video_ann),
+      .rgb(rgb888), .de(de), .hs(hsync), .vs(vsync), .skip(skip),
+      .video_rgb(video_rgb), .video_de(video_de), .video_hs(video_hs),
+      .video_vs(video_vs), .video_skip(video_skip)
+  );
+
+`ifdef MIRLO_NO_ANALOGIZER
+  assign {an_bank3, an_bank2, an_bank1_b} = '0;
+`else
+  // The Analogizer uses the full scan-out, independently of the Pocket's Screen Size crop.
+  reg [23:0] an_rgb_delay = 0;
+  reg an_de_delay = 0, an_hs_delay = 0, an_vs_delay = 0, an_skip_delay = 0;
+  always @(posedge clk_vid) begin
+    an_rgb_delay <= rgb888;
+    an_de_delay <= de;
+    an_hs_delay <= hsync;
+    an_vs_delay <= vsync;
+    an_skip_delay <= skip;
+  end
+  an_out an_video (
+      .clk(clk_vid), .rst(1'b0),
+      .mode(an_mode_s2), .woven(an_vid_woven),
+      .rgb(an_rgb_delay), .hs(an_hs_delay), .vs(an_vs_delay), .de(an_de_delay), .skip(an_skip_delay),
+      .bank3(an_bank3), .bank2(an_bank2), .bank1_b(an_bank1_b)
+  );
+`endif
 
   ////////////////////////////////////////////////////////////////////////////////////////
   // Sound

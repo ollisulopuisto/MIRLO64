@@ -1,24 +1,12 @@
 {
   "quartus": "25.1std.0 Build 1129 10/21/2025 SC Lite Edition",
-  "sources": "4570abe2b2b4bc9de7ed151f4647923f12cf289a3fedfb42d6c14327dd545b73",
+  "sources": "8119411a9a63dde381ca9f056f57654b96dc4ff3b1e04d20bc88040a994a8281",
   "fits": [
     {
-      "seed": 14,
-      "worst_slack_ns": 0.073,
-      "alms": 17689,
-      "date": "2026-10-18"
-    },
-    {
-      "seed": 13,
-      "worst_slack_ns": 0.065,
-      "alms": 17694,
-      "date": "2026-10-18"
-    },
-    {
-      "seed": 15,
-      "worst_slack_ns": 0.017,
-      "alms": 17783,
-      "date": "2026-10-18"
+      "seed": 10,
+      "worst_slack_ns": 0.085,
+      "alms": 18237,
+      "date": "2026-11-28"
     }
   ]
 }

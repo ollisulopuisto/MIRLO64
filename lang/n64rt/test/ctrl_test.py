@@ -2,7 +2,7 @@
 """The per-game controller layouts (../n64rt_ctrl.h): the families do what they say through the pad mapping (the C of pad_host.c), the
 cartridge table only has real cartridges (the save-type database's), a game's saved record survives and is refused when damaged, and the
 menu's layout lists lay over the right source.   python3 ctrl_test.py   (needs gcc)"""
-import concurrent.futures, os, re, subprocess, sys, tempfile
+import os, re, subprocess, sys, tempfile
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 from pad_test import K, N
@@ -19,10 +19,7 @@ def fail(msg):
 
 def build(name):
     exe = os.path.join(tempfile.mkdtemp(), name)
-    # Bolt optimization: compile ephemeral test harnesses with -O0 instead of -O1.
-    # The C harness execution workload is tiny (<5ms total), so -O1 optimization passes
-    # add ~130-150ms of redundant compilation latency without measurable runtime benefit.
-    subprocess.check_call(['gcc', '-O0', '-Wall', '-Wextra', '-o', exe, os.path.join(HERE, name + '.c')])
+    subprocess.check_call(['gcc', '-O1', '-Wall', '-Wextra', '-o', exe, os.path.join(HERE, name + '.c')])
     return exe
 
 
@@ -31,28 +28,9 @@ def run(exe, *args, stdin=None):
 
 
 def main():
-    # Bolt optimization: compile independent ephemeral C test harnesses (ctrl_host and pad_host)
-    # concurrently using ThreadPoolExecutor(max_workers=2). Eliminates serialized compilation latency,
-    # reducing compilation startup time from ~180ms to ~98ms (~30% overall test runtime improvement).
-    with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
-        ctrl_fut = pool.submit(build, 'ctrl_host')
-        pad_fut = pool.submit(build, 'pad_host')
-        ctrl, pad = ctrl_fut.result(), pad_fut.result()
-    # Bolt optimization: reuse persistent pad_host and ctrl_host processes over line-buffered pipes.
-    # Eliminates 170+ separate subprocess spawn invocations, reducing test run time by >50%.
-    pad_proc = subprocess.Popen([pad, '-u'], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
-    ctrl_proc = subprocess.Popen([ctrl, '-u'], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
-
-    def ctrl_query(cmd_str):
-        ctrl_proc.stdin.write(cmd_str + '\n')
-        ctrl_proc.stdin.flush()
-        return ctrl_proc.stdout.readline().strip()
-
+    ctrl, pad = build('ctrl_host'), build('pad_host')
     presets = {}
-    ctrl_proc.stdin.write('presets\n')
-    ctrl_proc.stdin.flush()
-    for _ in range(len(FAM)):
-        line = ctrl_proc.stdout.readline()
+    for line in run(ctrl, 'presets').splitlines():
         f, s0, s1, m1, *m = line.split()
         presets[int(f)] = dict(s0=int(s0, 16), s1=int(s1, 16), m1=int(m1, 16), map=[int(x, 16) for x in m])
 
@@ -61,9 +39,7 @@ def main():
         p = presets[fam]
         s0, s1 = p['s0'], p['s1'] & p['m1']
         k = typ << 28 | sum(1 << K[n] for n in names)
-        pad_proc.stdin.write('%x %x %x %x %s\n' % (k, joy, s0, s1, ' '.join('%x' % w for w in p['map'])))
-        pad_proc.stdin.flush()
-        out = pad_proc.stdout.readline().split()
+        out = run(pad, stdin='%x %x %x %x %s\n' % (k, joy, s0, s1, ' '.join('%x' % w for w in p['map']))).split()
         b = int(out[0], 16)
         return {n for n, bit in N.items() if b & bit}, int(out[1]), int(out[2])
 
@@ -99,12 +75,10 @@ def main():
     # fighter: C-up (jump) on X, Z on Y and L, L on a dock pad's ZL
     expect('fighter', ['X'], ['CUP']); expect('fighter', ['Y'], ['Z']); expect('fighter', ['L1'], ['Z']); expect('fighter', ['L2'], ['L'])
     expect('fighter', ['select'], ['CDOWN']); expect('fighter', ['A'], ['A'])
-    # a family sets the Modifier and (platformer, shooter) "C buttons", never "Stick" / "D-pad"
+    # a family owns the Modifier and the table, nothing of the stick's feel (dead zone and range are the player's)
     for f, p in presets.items():
-        if p['m1'] & ~(31 << 10):
-            fail('family %d owns more of set1 than "C buttons": %x' % (f, p['m1']))
-        if f not in (1, 2) and p['m1']:
-            fail('family %d owns set1 bits without setting them' % f)
+        if p['m1'] or p['s1']:
+            fail('family %d owns set1 bits: %x / %x' % (f, p['m1'], p['s1']))
         if p['s0'] & ~(31 << 10):
             fail('family %d sets more of set0 than the Modifier: %x' % (f, p['s0']))
 
@@ -122,29 +96,24 @@ def main():
         if i in seen: fail('cartridge %s is twice in the table' % i)
         seen.add(i)
     for i, want in (('NSME', 1), ('NSMJ', 1), ('NGEP', 2), ('NTQE', 3), ('NKTE', 4), ('NALE', 5), ('XXXX', -1), ('NSM', -1)):
-        got = int(ctrl_query(f'family {i}'))
+        got = int(run(ctrl, 'family', i).strip())
         if got != want and not (len(i) == 3):
             fail('family %s: %d, expected %d' % (i, got, want))
 
     # a game's saved layout: it comes back, and any damage to it, or a short file, refuses it
-    s0, s1, m = 6 << 10 | 0x7FFF, 1 << 10 | 2 << 15 | 1 << 22 | 0x3FFF000, [0x12345678 & 0x3FFFFFFF, 1, 2, 3, 0x3FFFFFFF]
+    s0, s1, m = 6 << 10 | 0x7FFF | 0x2AA << 20, 3 | 0x3FFF000, [0x12345678 & 0x3FFFFFFF, 1, 2, 3, 0x3FFFFFFF]
     args = ['%x' % s0, '%x' % s1, *('%x' % w for w in m)]
-    want = '1 %x %x %s' % (s0 & (31 << 10), s1 & (31 << 10 | 31 << 15 | 3 << 22), ' '.join('%x' % w for w in m))
-
-    def check_record(dw=None, db=None, length=None):
-        cmd = f"record {' '.join(args)} {1 if dw is not None else 0} {dw or 0} {db or 0} {1 if length is not None else 0} {length or 0}"
-        return ctrl_query(cmd)
-
-    got = check_record()
+    want = '1 %x %x %s' % (s0 & (31 << 10 | 0x3FF << 20), 0, ' '.join('%x' % w for w in m))
+    got = run(ctrl, 'record', *args).strip()
     if got != want:
         fail('record: %s, expected %s' % (got, want))
     for word in range(9):
         for bit in (0, 7, 31):
-            if check_record(word, bit) != '0':
+            if run(ctrl, 'record', *args, str(word), str(bit)).strip() != '0':
                 # (a flip in a bit the mask drops is not damage: words 1 and 2)
                 if word in (1, 2): continue
                 fail('record with word %d bit %d flipped was accepted' % (word, bit))
-    if check_record(8, 0, 35) != '0':
+    if run(ctrl, 'record', *args, '8', '0', '35').strip() != '0':
         fail('a record of 35 bytes was accepted')
     # the menu file against the Pocket's limits (Analogue's docs: 16 entries shown, names 23 characters, a list 16 options, ids unique 16-bit):
     # a longer file is "Load error in interact" at the core's start
@@ -162,26 +131,16 @@ def main():
         if v['type'] == 'list' and not 0 <= v['defaultval'] < len(v['options']): fail('interact.json %r defaultval' % v['name'])
     # the menu's picks over a layout: the game's saved one, else its family's, else Standard
     def session(saved, fam, script):
-        ctrl_query(f'session_start {saved} {fam}')
-        out = []
-        for line in script.splitlines():
-            line = line.strip()
-            if not line:
-                continue
-            ctrl_proc.stdin.write(line + '\n')
-            ctrl_proc.stdin.flush()
-            if line.startswith(('eff', 'cap')):
-                out.append(ctrl_proc.stdout.readline())
+        out = run(ctrl, 'session', str(saved), str(fam), stdin=script).splitlines()
         return [[int(x, 16) for x in line.split()[1:]] for line in out]
-    def eff(saved, fam, pk=(0, 0, 0, 0), menu=(0, 0)):
-        return session(saved, fam, 'pick %d %d %d %d\nmenu %x %x\neff\n' % (*pk, *menu))[0]
+    def eff(saved, fam, pk=(0, 0, 0, 0, 1), menu=(0, 0)):
+        pk = tuple(pk) + (1,) * (5 - len(pk))                       # (the Analog sticks list's default is 1)
+        return session(saved, fam, 'pick %d %d %d %d %d\nmenu %x %x\neff\n' % (*pk, *menu))[0]
     def fld(words, f): return (words[f // 6] >> (5 * (f % 6))) & 31
     def keys(e, names, joy=0x80808080, typ=3):
         s0, s1, *m = e
         k = typ << 28 | sum(1 << K[n] for n in names)
-        pad_proc.stdin.write('%x %x %x %x %s\n' % (k, joy, s0, s1, ' '.join('%x' % w for w in m)))
-        pad_proc.stdin.flush()
-        out = pad_proc.stdout.readline().split()
+        out = run(pad, stdin='%x %x %x %x %s\n' % (k, joy, s0, s1, ' '.join('%x' % w for w in m))).split()
         b = int(out[0], 16)
         return sorted(n for n, bit in N.items() if b & bit), int(out[1]), int(out[2])
     def want(e, names, buttons, stick=(0, 0), **kw):
@@ -226,22 +185,30 @@ def main():
     # D-pad keys
     for pick, buttons, stick in ((0, [], (-80, 0)), (1, ['DLEFT'], (0, 0)), (2, ['DLEFT'], (-80, 0)), (3, ['CLEFT'], (0, 0))):
         want(eff(0, -1, (0, 0, 0, pick)), ['left'], buttons, stick)
+    # Analog sticks (a dock pad with sticks: type 3): the left stick right (lx 0xFF), the right stick up (ry 0x10)
+    LR, RU = 0x808080FF, 0x10808080
+    want(eff(0, -1), [], ['CUP'], joy=RU); want(eff(0, -1), [], [], (80, 0), joy=LR)           # the default: left = the N64 stick, right = the C buttons
+    want(eff(0, -1, (0, 0, 0, 0, 0)), [], [], joy=RU); want(eff(0, -1, (0, 0, 0, 0, 0)), [], [], (80, 0), joy=LR)   # L stick / R none
+    want(eff(0, -1, (0, 0, 0, 0, 2)), [], [], (40, 0), joy=LR); want(eff(0, -1, (0, 0, 0, 0, 2)), [], ['CUP'], joy=RU)   # L half / R C
+    want(eff(0, -1, (0, 0, 0, 0, 3)), [], ['DRIGHT'], joy=LR)                                   # L D-pad / R C
+    want(eff(0, -1, (0, 0, 0, 0, 4)), [], ['CRIGHT'], joy=LR)                                   # L C buttons / R stick
+    got = keys(eff(0, -1, (0, 0, 0, 0, 4)), [], joy=RU)
+    if got[0] or got[2] <= 0: fail('R stick as the N64 stick: %s' % (got,))
+    want(eff(0, -1, (0, 0, 0, 0, 5)), [], [], joy=LR); want(eff(0, -1, (0, 0, 0, 0, 5)), [], [], joy=RU)   # both none
     # a pick out of the list's range is Auto
-    if eff(0, P, (9, 9, 9, 9)) != eff(0, P): fail('picks out of range changed the layout')
+    if eff(0, P, (9, 9, 9, 9, 9)) != eff(0, P): fail('picks out of range changed the layout')
     # Save keeps the layout in use with the picks; a saved layout is what Auto then uses; the picks still win over it; Forget goes back
-    r = session(0, SKATE, 'pick 0 2 0 0\nmenu 0 0\ncap\nsave\npick 0 0 0 0\neff\nforget\neff\n')
+    r = session(0, SKATE, 'pick 0 2 0 0 1\nmenu 0 0\ncap\nsave\npick 0 0 0 0 1\neff\nforget\neff\n')
     if fld(r[0][2:], 15) != 10 or r[0][0] != 6 << 10: fail('Save of a layout with a pick: %s' % (r[0],))
     if fld(r[1][2:], 15) != 10: fail('a saved game layout is not used under Auto: %s' % (r[1],))
     if fld(r[2][2:], 15) != 1 or fld(r[2][2:], 0) != 10: fail('Forget did not return Auto to the family: %s' % (r[2],))
-    r = session(1, P, 'pick 1 0 0 0\nmenu 0 0\neff\n')
+    r = session(1, P, 'pick 1 0 0 0 1\nmenu 0 0\neff\n')
     if fld(r[0][2:], 0) != 1 or r[0][0] != 3 << 10: fail('a pick over a saved layout: %s' % (r[0],))
-    pad_proc.stdin.close()
-    if pad_proc.wait() != 0:
-        fail('pad_host failed (%d)' % pad_proc.returncode)
-    ctrl_proc.stdin.write('quit\n')
-    ctrl_proc.stdin.close()
-    if ctrl_proc.wait() != 0:
-        fail('ctrl_host failed (%d)' % ctrl_proc.returncode)
+    # the stick's feel is kept by a family, a game's saved layout carries it; the menu's own Modifier still wins over a family's
+    feel = 2 << 20 | 3 << 25                          # dead zone code 2, range code 3
+    if eff(0, 3, menu=(feel, 0))[0] != feel | 6 << 10: fail('a family changed the stick\'s feel: %x' % eff(0, 3, menu=(feel, 0))[0])
+    if eff(0, 3, menu=(feel | 1 << 10, 0))[0] != feel | 1 << 10: fail('a family overrode the menu Modifier with the feel set')
+    if eff(1, 3, menu=(feel, 0))[0] != 3 << 10: fail('a game\'s saved layout kept the menu\'s feel: %x' % eff(1, 3, menu=(feel, 0))[0])
     print('ctrl_test: %s' % ('FAIL (%d)' % bad if bad else 'PASS'))
     return 1 if bad else 0
 

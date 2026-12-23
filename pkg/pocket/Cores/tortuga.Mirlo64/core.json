@@ -3,19 +3,21 @@
     "magic": "APF_VER_1",
     "metadata": {
       "platform_ids": [
-        "n64"
+        "n64",
+        "gbc",
+        "gb"
       ],
       "shortname": "Mirlo64",
       "description": "MIRLO 64: A Nintendo 64 core for the Analogue Pocket",
       "author": "tortuga",
       "url": "https://github.com/tortugaveloz/MIRLO64",
-      "version": "0.2",
-      "date_release": "2026-10-16"
+      "version": "1.0.2",
+      "date_release": "2026-11-28"
     },
     "framework": {
       "target_product": "Analogue Pocket",
       "version_required": "1.1",
-      "sleep_supported": false,
+      "sleep_supported": true,
       "dock": {
         "supported": true,
         "analog_output": false

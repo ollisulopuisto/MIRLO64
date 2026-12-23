@@ -11,7 +11,7 @@
  *
  *   - threads, message queues, events, timers: a priority-preemptive
  *     scheduler of the game's threads (n64rt_os.c, n64rt_exc.S)
- *   - VI, PI (the ROM is in SDRAM), SI (the Pocket's controllers), AI and
+ *   - VI, PI (the ROM is split between SDRAM and PSRAM), SI (the Pocket's controllers), AI and
  *     the RSP's tasks (n64rt_io.c)
  *
  * A game supplies an n64rt_game_t: where its ROM is, how it boots, and the
@@ -208,10 +208,12 @@ int n64rt_hook_break(u32 epc);
 
 typedef struct {
     const char  *name;
-    u32          rom_sdram;         /* where the ROM sits in SDRAM (its words as the N64's) */
+    u32          rom_sdram;         /* ROM's bridge address (legacy field name; the ROM can span both memories) */
     u32          rom_size;
     u32          boot_rom, boot_vram, boot_len;   /* what IPL3 copies (ROM offset -> RDRAM) */
     u32          entry;             /* where IPL3 jumps */
+    u32          ipl3;              /* the boot code's kind: N64RT_IPL3_* (0: the console's, which copies boot_len bytes) */
+    u32          elf_off;           /* N64RT_IPL3_ELF: the ROM offset of the ELF file the boot code loads */
     u32          mem_size;          /* RDRAM the game sees: 4 or 8 MiB */
     u32          cic;               /* 6101..6106: the CIC (osCicId, 0x80000310, is not this number: n64rt_boot.c) */
     const n64rt_patch_t *patches;
@@ -223,6 +225,16 @@ typedef struct {
     const u32   *hooks;
     u32          nhooks;
 } n64rt_game_t;
+
+/* The boot code of an open-source IPL3 (an N64 program's own, in the ROM at 0x40) and what it loads, instead of the console's
+ * copy of boot_len bytes from ROM 0x1000 to the header's entry. N64RT_IPL3_ELF: the program is an ELF file in the ROM (found by
+ * the boot code from ROM 0x1000 on, at a 256-byte boundary, elf_off): every PT_LOAD segment goes to its address, the entry is
+ * the ELF's, the boot flags are in DMEM's first 16 bytes and the rest of DMEM and IMEM are 0, and none of the console's boot
+ * words are in the RDRAM's first 0x400 bytes. N64RT_IPL3_FLAT: a flat file at ROM 0x1000, to the header's entry, as many bytes
+ * as the header's word at 0x10 says (boot_len; 0 or too many for the RDRAM: 1 MiB); the boot words are the console's, DMEM and
+ * IMEM are 0. */
+#define N64RT_IPL3_ELF  1u
+#define N64RT_IPL3_FLAT 2u
 
 /* The word a CIC's IPL3 writes as osCicId (0x8000_0310): the 6103's 0x17D7, the 6105's 0x17D9, the 6106's 0x17D8; the
  * others write nothing there (0). The 6103's and the 6106's IPL3 also leave it in IMEM's first word (n64rt_rsp.c). */
@@ -245,16 +257,18 @@ void n64rt_run(const n64rt_game_t *g) __attribute__((noreturn));
  * bridge's place of it, 0x4000_0000 + its offset in the file) and rom_size,
  * then n64rt_run(g); the port fills in the rest of g.
  * The ROM is read where the Pocket's load leaves it and never moved
- * (lang/mips/include/layout.h): its first 32 MiB in the PSRAM, the rest in
- * the SDRAM (MONITOR.ID bit 7), both through the core's window at
+ * (lang/mips/include/layout.h): its first 30 MiB in PSRAM, the rest in
+ * SDRAM, both through the core's window at
  * N64RT_ROM_WIN, whose byte o is the file's at 1 MiB + o -- the cartridge's
  * reads of the ROM, decoded as the game's are. n64rt_rom_word() and
  * n64rt_rom_copy() read it. */
 #define N64RT_ROM_FILE_OFF 0x00100000u
-#define N64RT_ROM_PSRAM_MAX 0x02000000u    /* the ROM's part in the PSRAM */
+#define N64RT_ROM_SPLIT 0x01E00000u    /* ROM offsets below this are in PSRAM */
 #define N64RT_ROM_WIN      0x30000000u
 u32  n64rt_rom_word(u32 off);
 void n64rt_rom_copy(void *dst, u32 off, u32 size);
+/* the random word an open-source IPL3 collects while it boots and leaves in DMEM (n64rt_boot.c) */
+extern u32 n64rt_boot_entropy;
 void n64rt_boot_game_file(n64rt_game_t *g) __attribute__((noreturn));
 
 /* the RDRAM window, as the runtime's native code reaches it */
@@ -283,15 +297,52 @@ void n64rt_resched(void);                  /* switch if a higher-priority thread
 OSTime n64rt_time(void);                   /* the N64's Count rate, 46.875 MHz, 64-bit */
 void n64rt_tick(void);                     /* the timer interrupt: VI fields, timers */
 void n64rt_io_init(void);
-extern u32 n64rt_cpu64, n64rt_cpu_alu, n64rt_cpu_sh, n64rt_cpu_md;   /* what the game CPU does of the VR4300's 64-bit integers (n64rt_os.c) */
 extern u32 n64rt_yield_wait_ms;            /* a port's: a graphics task's yield held back this long (n64rt_rsp.c) */
-/* controller 1's accessory (n64rt_pak.c): the game's own osPfs* and osGbpak*
+/* the accessories of controllers 1 and 2 (n64rt_pak.c): the game's own osPfs* and osGbpak*
  * run on these blocks */
-enum { N64RT_PAK_NONE, N64RT_PAK_CONTROLLER, N64RT_PAK_TRANSFER };   /* (the "Controller 1 pak" setting's values: n64rt_pak.c) */
+enum { N64RT_PAK_NONE, N64RT_PAK_CONTROLLER, N64RT_PAK_TRANSFER, N64RT_PAK_VIRTUAL };   /* (the "Controller paks" setting's kinds: n64rt_pak.c) */
 void n64rt_pak_init(void);
 int  n64rt_pak_kind(int ch);
 int  n64rt_pak_rw(int ch, u32 addr, u8 *block, int write);
+/* the SNAC port's real controllers (n64rt_snac.c): where a device answers on a port it is that channel of the PIF */
+int  n64rt_snac_hw(void);                  /* the SoC has the block */
+void n64rt_snac_sync(void);                /* follow the setting, read who is there */
+int  n64rt_snac_present(int ch);
+int  n64rt_snac_xfer(int ch, const u8 *tx, u32 txlen, u8 *rx, u32 rxlen, u32 *got);
+u32  n64rt_snac_wait_take(void);           /* the SoC clocks spent on the wire since the last call */
 u8   n64rt_pak_crc(const u8 *block);
+void n64rt_pak_state_begin(void);         /* around the copy of the runtime's memory in a save state: a Transfer Pak is unplugged in it */
+void n64rt_pak_state_end(void);
+void n64rt_pak_state_resumed(void);        /* after a state is put back: the Transfer Paks look for their cartridges again */
+/* the GameShark codes (n64rt_cheat.c): read once, when the game starts, and run in every field */
+void n64rt_cheat_init(void);
+/* how long the GameShark picker ran, in the SoC's uptime cycles (0 when it did not): the game's start puts the CPU's Count back by it (n64rt_os_count_rewind), so that a wait in the picker is
+ * not part of the console's age when the game starts: the game sees the Count it would have seen without the picker. Zero in every other start. */
+extern u64 n64rt_picker_cycles;
+void n64rt_os_count_rewind(u64 cycles);
+/* the GameShark picker (n64rt_gspick.c): the ROM's first 0x40 bytes, a .z64's; returns when the game is to start */
+void n64rt_gspick(const u8 *head);
+void n64rt_cheat_field(void);
+u32  n64rt_slot_size(u32 slot, u32 want);  /* a data slot's file size in the core's table (0: no file); want != 0 sets it (n64rt_pak.c) */
+/* the Transfer Paks (SD)' Game Boy cartridges, n = 0 (controller 1's) and 1 (controller 2's), each made of a data.json ROM slot and the Game Boy game's own save file (n64rt_gbvirt.c) */
+int  n64rt_gbv_look(int n);               /* 1: a cartridge is in its slot (a ROM with a header checksum and logo right, of a mapper it has) and n64rt_gbv_field has made it */
+u32  n64rt_gbv_id(int n);                 /* its header's CRC */
+void n64rt_gbv_power(int n, int on);      /* the cartridge's power: on is its reset */
+void n64rt_gbv_block(int n, u32 addr);     /* before the pak reads a block of 32 bytes at addr: the cache's lines of them are dropped, so that the game reads the memory's bytes */
+u8   n64rt_gbv_read(int n, u32 addr);     /* its bus, 0x0000 - 0xBFFF */
+void n64rt_gbv_write(int n, u32 addr, u8 value);
+void n64rt_gbv_field(void);               /* every video field: a new ROM makes its cartridge and reads its save, the RAM the game wrote and left alone for 2 s is written to the Game Boy game's save file; the only place that talks to the Pocket */
+void n64rt_gbv_make(int n);                /* the ROM in its slot is made a cartridge now, if the pak is the SD one (n64rt_pak_init), not at the next video field */
+void n64rt_gbv_restart_prep(void);         /* the game is about to start over (n64rt_restart.c): the ROMs just loaded made cartridges, the RAM written back, the cartridges power-cycled */
+void *n64rt_gbv_keep(u32 *bytes);          /* the cartridges' state, which a restart keeps */
+/* "Restart Game" (n64rt_restart.c): the action in the core's settings starts the game over, as a console switched off and on */
+void n64rt_restart_snapshot(void);         /* main(), at the program's own start: the .data a restart puts back */
+void n64rt_restart_booted(void);           /* main(), on a start that is a restart's: says so */
+void n64rt_restart_poll(void);             /* every tick (MONITOR.PEND bit 2): was the action chosen */
+extern u32 n64rt_restarted;                /* 0, or how many times the program has started over */
+#ifdef N64RT_RESTART_FP
+void n64rt_restart_fp(void);               /* a test build: the hardware's registers as the game is about to start, one line each */
+#endif
 void *n64rt_rdram_alloc(u32 size);         /* zeroed RDRAM the game can reach (above its mem_size) */
 /* a task of another microcode (not graphics or audio): a game port may
  * provide it (weak; 1 = done) */
@@ -299,6 +350,7 @@ int n64rt_other_task(OSTask *t);
 void n64rt_vi_field(void);                 /* a VI field elapsed (n64rt_tick) */
 /* an RCP register the game reaches itself (the trap): 1 = done */
 int n64rt_hw_read(u32 addr, u32 *v);
+extern u32 n64rt_tlbreal;                  /* the CPU has the VR4300's own TLB (COP0 23): no tables here */
 int n64rt_tlb_phys(u32 va, u32 *pa);       /* a page the game mapped (osMapTLB): 1, and its RDRAM address */
 void n64rt_tlb_frames_loaded(u32 pa, u32 bytes);   /* the cartridge read into the RDRAM there: the TLB entries kept of those frames go (n64rt_os.c) */
 int n64rt_hw_write(u32 addr, u32 v);

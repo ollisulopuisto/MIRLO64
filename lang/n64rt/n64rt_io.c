@@ -1,9 +1,10 @@
 /* n64rt: the N64's hardware behind libultra's functions -- VI, PI, SI, AI,
  * the RSP's tasks, the caches, libultra's 64-bit helpers.
  *
- * The RSP's tasks are reported for now (and finish at once): the graphics
- * path (f3d_emit -> the geom core -> MRDP) and the audio path (the audio
- * core's ABI firmware) come next. */
+ * The RSP's tasks run on Mirlo's RSP with the game's own microcode, and the
+ * RDP draws what they leave in RDRAM (n64rt_rsp.c). The AI is in hardware
+ * (rtl/soc/rcp_ai.sv) when the SoC has it; else the game CPU feeds the
+ * Pocket's audio FIFO itself (n64rt_rsp.c). */
 #include <string.h>
 #include <generated/csr.h>
 #include <system.h>
@@ -45,17 +46,22 @@ static void vi_hw_note_origin(void);
 static struct { OSMesgQueue *mq; OSMesg msg; u32 retrace, count; } s_vi_ev;
 static u32 s_fb_cur, s_fb_next, s_fb_prev;
 /* The frame buffers the game has handed the VI lately (osViSwapBuffer, VI_ORIGIN): where the RDP draws.
- * A cartridge DMA into one of them waits for the RDP (pi_copy). */
-static u32 s_fb_ring[4]; static u32 s_fb_ring_n;
+ * A cartridge DMA into one of them waits for the RDP (pi_copy). An origin the VI has not shown for FB_AGE fields is no
+ * longer one: libultra's first ORIGIN, before the game hands it a buffer, is a line into the RDRAM's first bytes (0x280), and
+ * kept for good it made every DMA into the low memory of a game that streams from the cartridge wait for the RDP's frame
+ * (a game's audio thread held up for 11 ms at a time). */
+#define FB_AGE 120u
+static u32 s_fb_ring[4]; static u32 s_fb_ring_n; static u32 s_fb_seen[4];
+static u32 s_fields;
 static void fb_note(u32 fb)
 {
     fb &= 0x007FFFFFu;
-    for (u32 i = 0; i < 4u; i++) if (s_fb_ring[i] == fb) return;
+    for (u32 i = 0; i < 4u; i++) if (s_fb_ring[i] == fb) { s_fb_seen[i] = s_fields; return; }
+    s_fb_seen[s_fb_ring_n & 3u] = s_fields;
     s_fb_ring[s_fb_ring_n++ & 3u] = fb;
 }
 u32 n64rt_swaps;                         /* (framebuffer swaps the scan-out took: a game's frames) */
 static u32 s_tasks[3];
-static u32 s_fields;
 u32 n64rt_fields(void) { return s_fields; }             /* (fields so far: a debugging build's traces start at one) */
 void n64rt_osCreateViManager(OSPri pri) { (void)pri; }
 /* OSViMode: u8 type, then the common registers (ctrl, width, ...) */
@@ -84,6 +90,12 @@ static u32 s_vi_gamma;
  * Stadium's hi-res menus and its 3D screens: a frame of noise), and its gamma
  * a part of one (a band of the picture far too bright). */
 static u32 s_vi_width_cur = 320, s_vi_gamma_cur;
+/* VI_STATUS type 3: the frame buffer's pixels are 32-bit (RGBA8888), 4 bytes each -- VI_WIDTH stays a count of pixels, so
+ * the pitch in bytes, the words a row reads and the picture's bytes double; the scan-out is told by WIDTH's bit 17 and
+ * takes it with the pitch at its frame boundary (rtl/soc/n64_video.sv vi_px32). The game's (s_vi_px32) and the one
+ * given to the scan-out with the width (s_vi_px32_cur), as the width's two. */
+static u32 s_vi_px32, s_vi_px32_cur;
+#define VI_BPP(px32) ((px32) ? 4u : 2u)
 /* What the scan-out shows (rtl/soc/n64_video.sv) is the VI's own: a 640-clock line, 240 lines, the picture's window in them
  * (H_START / H_END and V_START / V_END, from the VI's 108 and 37 -- PAL's 128 and 95), the framebuffer's pixel
  * (i X_SCALE) >> 10 at the window's clock i and its row (j Y_SCALE) >> 10 at its line j, the rows WIDTH pixels apart. The VI's
@@ -133,7 +145,7 @@ static u32 vi_pic_bytes(void)
     if (!rows) rows = 240u;
     u32 ys = s_vi_ys > 0x800u ? 0x800u : s_vi_ys ? s_vi_ys : 0x400u;
     n64rt_vi_fit(y0, rows, ys, &rows, &ys);
-    return w * 2u * (((rows * ys) >> 10) + 2u);
+    return w * VI_BPP(s_vi_px32_cur) * (((rows * ys) >> 10) + 2u);
 }
 static void vi_width_gamma(void)
 {
@@ -143,14 +155,23 @@ static void vi_width_gamma(void)
     const u32 xs = s_vi_xs & 0xFFFu ? (s_vi_xs > 0x400u ? 0x400u : s_vi_xs & 0xFFFu) : 0x200u;
     u32 ys = s_vi_ys > 0x800u ? 0x800u : s_vi_ys ? s_vi_ys : 0x400u;     /* (2.0 at most: a serrated picture's field, every other row) */
     n64rt_vi_fit(y0, rows, ys, &rows, &ys);
-    /* the window's last pixel's source pixel, the priming's seven before it (rtl/soc/n64_video.sv NPE - NF), two to a word, and one more */
-    const u32 nw = ((((pw - 1u) * xs) >> 10) + 8u) / 2u + 1u;
+    /* A window that asks for more pixels than the row has (a mode with WIDTH 384 and X_SCALE 0.649 takes 597 clocks of H_START 128 to
+     * H_END 725: 387 pixels) reads the next row's first ones at its right end, as the console's VI does -- where a television's
+     * overscan hides them. The scan-out shows the whole line, so they are not shown: the window ends with the row. */
+    if (w < 512u && pw) {
+        const u32 maxpw = ((w << 10) - 1u) / xs + 1u;
+        if (pw > maxpw) pw = maxpw;
+    }
+    /* the window's last pixel's source pixel, the priming's seven before it (rtl/soc/n64_video.sv NPE - NF), two to a word (a
+     * 32-bit picture's: one), and one more */
+    const u32 np = (((pw - 1u) * xs) >> 10) + 8u;
+    const u32 nw = s_vi_px32_cur ? np + 1u : np / 2u + 1u;
     s_vi_tall_cur = 0;
     video_framebuffer_scale_write(xs | ys << 16);
     video_framebuffer_rowwords_write(nw);
     video_framebuffer_hwindow_write(px0 | pw << 16);
     video_framebuffer_window_write(y0 << 8 | rows << 16);
-    video_framebuffer_width_write(w | (s_vi_gamma_cur ? 1u << 16 : 0u) | TV_WIDTH_BIT);
+    video_framebuffer_width_write(w | (s_vi_gamma_cur ? 1u << 16 : 0u) | (s_vi_px32_cur ? 1u << 17 : 0u) | TV_WIDTH_BIT);
 }
 void n64rt_osViSetMode(void *mode)
 {
@@ -164,6 +185,7 @@ void n64rt_osViSetMode(void *mode)
         s_vi_l = l; if (ys) s_vi_ys = ys; if (xs) s_vi_xs = xs; s_vi_hs = m[7]; s_vi_vs = m[12]; s_vi_width_cur = ~0u;       /* (taken with the width, at the next field) */
     }
     s_vi_gamma = (((const u32 *)mode)[1] >> 3) & 1u;     /* comRegs.ctrl: VI_CTRL_GAMMA_ON */
+    s_vi_px32 = (((const u32 *)mode)[1] & 3u) == 3u;     /* comRegs.ctrl: VI_CTRL_TYPE_32 (taken with the width, at the next field) */
     s_vi_black = 0;                          /* (libultra: a new mode's state is "mode updated" alone) */
     {   /* OSViMode: type (u8, padded), comRegs {ctrl, width, burst, vSync, hSync, leap, hStart, xScale,
          * vCurrent}, fldRegs[2] {origin, yScale, vStart, vBurst, vIntr} */
@@ -219,7 +241,7 @@ void *n64rt_osViGetNextFramebuffer(void) { return (void *)(uintptr_t)s_fb_next; 
 /* A stretch of the game's code, compared every VI field with the copy taken
  * at boot (n64rt_watch_arm): Pokemon Stadium's func_800060E0 at 0x8000_6170
  * came back overwritten twice, with what looked like audio samples. Read
- * uncached (KSEG1): the audio core and MRDP write SDRAM behind the D-cache. */
+ * uncached (KSEG1): the audio core and RDP write SDRAM behind the D-cache. */
 #define WATCH_PA    0x00006000u
 #define WATCH_WORDS 256u
 static u32 s_watch[WATCH_WORDS];
@@ -263,9 +285,10 @@ static void vi_apply_base(void)
 {
     u32 base = s_fb_next;
     if (s_vi_width_cur >= 512u && s_vi_width_cur != ~0u && s_fb_prev < s_fb_next) {
-        /* (one row of the 640-pixel picture, 1280 bytes, apart: WIDTH 640's two rows' pitch is WIDTH * 2, WIDTH 1280's is WIDTH) */
-        const u32 d = s_fb_next - s_fb_prev;
-        if (d == s_vi_width_cur * 2u || (s_vi_width_cur >= 1024u && d == s_vi_width_cur)) base = s_fb_prev;
+        /* (one row of the 640-pixel picture, 1280 bytes, apart: WIDTH 640's two rows' pitch is WIDTH * 2, WIDTH 1280's is WIDTH;
+         * a 32-bit picture's twice that) */
+        const u32 d = s_fb_next - s_fb_prev, b = VI_BPP(s_vi_px32_cur);
+        if (d == s_vi_width_cur * b || (s_vi_width_cur >= 1024u && d == s_vi_width_cur * (b / 2u))) base = s_fb_prev;
     }
     if (base != s_fb_cur) {
         s_fb_cur = base;
@@ -301,13 +324,18 @@ static void vi_field_common(void)
         n64rt_dump_threads();
     }
 #endif
+    n64rt_cheat_field();
+    n64rt_gbv_field();
+#ifdef N64RT_GBTRACE
+    { extern void n64rt_trace_field(void); n64rt_trace_field(); }
+#endif
 }
 
 /* (n64rt_tick, interrupts off) */
 void n64rt_vi_field(void)
 {
     vi_field_common();
-    if (s_vi_width != s_vi_width_cur) { s_vi_width_cur = s_vi_width; vi_width_gamma(); }
+    if (s_vi_width != s_vi_width_cur || s_vi_px32 != s_vi_px32_cur) { s_vi_width_cur = s_vi_width; s_vi_px32_cur = s_vi_px32; vi_width_gamma(); }
     vi_apply_base();
     {
         /* Black: the game's (osViBlack), or a framebuffer that does not lie in
@@ -335,7 +363,7 @@ void n64rt_vi_after_boundary(void)
     if (s_vi_gamma != s_vi_gamma_cur) { s_vi_gamma_cur = s_vi_gamma; vi_width_gamma(); }
 }
 
-/* ---- PI: the ROM is in SDRAM; domain 2 is the cartridge's save ------------------
+/* ---- PI: the ROM spans PSRAM and SDRAM; domain 2 is the cartridge's save ---------
  *
  * Domain 2 (PI 0x0800_0000) is the cartridge's save memory: a battery-backed SRAM (32 KiB: Ocarina of Time) reached by
  * DMA at an offset -- PI_WR_LEN reads it into the RDRAM, PI_RD_LEN writes the RDRAM into it -- or a FlashRAM (128 KiB:
@@ -403,15 +431,15 @@ static void copy_words(void *dst, const void *src, u32 size)
     }
 }
 void n64rt_gfx_quiesce(void) __attribute__((weak));
-/* does [pa, pa + size) touch a frame buffer (at its widest: 640 x 480 x 16 bits, 320 x 240 x 32)? */
+/* does [pa, pa + size) touch a frame buffer (at its widest: 640 x 480 x 16 bits, 320 x 240 x 32; a 32-bit hi-res one's twice) */
 static int fb_overlaps(u32 pa, u32 size)
 {
 #ifdef N64RT_OWN
     vi_hw_note_origin();                              /* (the VI in hardware: the runtime did not see the game's writes of ORIGIN) */
 #endif
-    const u32 bytes = s_vi_width_cur >= 512u && s_vi_width_cur != ~0u ? 640u * 480u * 2u : 320u * 240u * 4u;
+    const u32 bytes = s_vi_width_cur >= 512u && s_vi_width_cur != ~0u ? 640u * 480u * VI_BPP(s_vi_px32_cur) : 320u * 240u * 4u;
     for (u32 i = 0; i < 4u; i++)
-        if (s_fb_ring[i] && pa < s_fb_ring[i] + bytes && s_fb_ring[i] < pa + size) return 1;
+        if (s_fb_ring[i] && s_fields - s_fb_seen[i] < FB_AGE && pa < s_fb_ring[i] + bytes && s_fb_ring[i] < pa + size) return 1;
     return 0;
 }
 /* a DMA between the RDRAM and domain 2, by the CPU (what the engine does not: n64rt_save.h's d2_engine_addr) */
@@ -446,11 +474,23 @@ static s32 pi_copy(u32 dev, void *dram, u32 size, s32 dir)
         n64rt_log("n64rt: PI %s %lu (field %lu): dev %08lx -> %08lx, %lu bytes\n", dir == OS_READ ? "read" : "write", (unsigned long)s_n,
                   (unsigned long)n64rt_fields(), (unsigned long)dev, (unsigned long)(uintptr_t)dram, (unsigned long)size); }
 #endif
-    /* (a size that wraps the sum is no part of the ROM either) */
-    if (dir != OS_READ || size > n64rt_game->rom_size || off > n64rt_game->rom_size - size) {
-        n64rt_log("n64rt: PI %s dev %08lx size %lu: not the ROM -- ignored\n", dir == OS_READ ? "read" : "write",
-                  (unsigned long)dev, (unsigned long)size);
+    if (dir != OS_READ) {
+        n64rt_log("n64rt: PI write dev %08lx size %lu: not the ROM -- ignored\n", (unsigned long)dev, (unsigned long)size);
         return -1;
+    }
+    /* (a size that wraps the sum is no part of the ROM either) */
+    if (size > n64rt_game->rom_size || off > n64rt_game->rom_size - size) {
+        /* What is not the ROM -- past its end, or no device's at all -- the RDRAM still gets: the PI's open bus, as on the
+         * console, each half word the low half of its own address (what the PI put on the bus, which nothing drives over).
+         * A game that reads a save slot it found no copy of from page -1 (the cartridge's 0x1FFF_E000 on) finds that is no
+         * save, not the last one it read still in its buffer. */
+        const u32 in = off < n64rt_game->rom_size ? n64rt_game->rom_size - off : 0u;
+        if (in) n64rt_rom_copy(d, off, in);
+        for (u32 i = in; i < size; i++) { const u32 a = dev + i; d[i] = (u8)((a & 0xFFFEu) >> (a & 1u ? 0 : 8)); }
+        { static u32 s_n; if (s_n++ < 8u) n64rt_log("n64rt: PI read dev %08lx size %lu: %lu bytes of it not the ROM -- the open bus\n",
+                                                    (unsigned long)dev, (unsigned long)size, (unsigned long)(size - in)); }
+        n64rt_late_poll();
+        return 0;
     }
     n64rt_rom_copy(d, off, size);                    /* (through the window: the PSRAM's part and the SDRAM's) */
     n64rt_late_poll();
@@ -545,7 +585,8 @@ static void ctrl_init(void)
 static n64rt_ctrl_pick_t ctrl_picks(void)
 {
     n64rt_ctrl_pick_t pk = { apf_interact_interact2_normal_read(), apf_interact_interact2_shift_read(),
-                             apf_interact_interact2_shift_dpad_read(), apf_interact_interact2_dpad_keys_read() };
+                             apf_interact_interact2_shift_dpad_read(), apf_interact_interact2_dpad_keys_read(),
+                             apf_interact_interact2_sticks_read() };
     return pk;
 }
 static void ctrl_poll(void)
@@ -602,7 +643,9 @@ static void read_pad(OSContPad *p, int index)
  * when the dock reports a pad */
 static int pad_there(int i)
 {
+    if (n64rt_snac_present(i)) return 1;                   /* (a real controller on the SNAC port) */
     if (i == 0) return 1;
+    if (n64rt_pak_kind(i) != N64RT_PAK_NONE) return 1;     /* (controller 2's "Transfer Pak (SD)": a pad that is there, nothing pressed if the dock has none) */
     u32 k = i == 1 ? apf_input_cont2_key_read() : i == 2 ? apf_input_cont3_key_read() : apf_input_cont4_key_read();
     return KEY_TYPE(k) != 0u;
 }
@@ -693,9 +736,10 @@ s32 n64rt_osPfsIsPlug(OSMesgQueue *mq, u8 *pattern)
  * the type their status command gets with the 4 Kbit one exactly (Pilotwings 64 shows "EEPROM CHECK FAILED", Super Mario 64,
  * Star Fox 64 and Mario Kart 64 never get past their first screen when it says 16 Kbit). So it is told from outside: by the
  * SAVE-TYPE DATABASE, a text file on the SD card (n64savedb.txt, data.json's slot 4, n64rt_savedb.h) with a line per
- * cartridge ID, looked up once at boot with the ID in the ROM's header (eep_db_init) -- no game is named here, and a game that
- * is not in the file, or no file, is a 4 Kbit chip. There is no setting to override it (the core had an "EEPROM size" one, Auto /
- * 4 Kbit / 16 Kbit, interact field 8: removed -- the database decides; fix a game's entry in the file).
+ * cartridge ID, looked up once at boot with the ID in the ROM's header (eep_db_init) -- no game is named here; a game that
+ * is not in the file, or no file, is what its homebrew header says (an ID "?ED?", n64rt_savedb_header), else a 4 Kbit chip.
+ * There is no setting to override it (the core had an "EEPROM size" one, Auto / 4 Kbit / 16 Kbit, interact field 8:
+ * removed -- the database decides; fix a game's entry in the file).
  * A block of 64 or more, which only a 16 Kbit game is asked for, makes the slot 2,048 bytes whatever the database says.
  * For tests and for trying a game, at build time only: N64RT_EEP16K forces 16 Kbit (make EEP16K=1); N64RT_EEP_FORCE (an
  * expression: 1 the 4 Kbit chip, 2 the 16 Kbit one, else the database) stands for a database in a simulation. */
@@ -722,17 +766,20 @@ static void eep_db_init(void)
     bridge_settle();
     u32 len = apf_bridge_file_size_read();
     apf_bridge_slot_id_write(prev);
-    s_eep_db_16k = 0;
-    if (len == 0) { n64rt_log("n64rt: no save-type database: the EEPROM is 4 Kbit\n"); return; }
     if (len > LAYOUT_SAVEDB_MAX) len = LAYOUT_SAVEDB_MAX;
     const u32 w = n64rt_rom_word(0x38u), v = n64rt_rom_word(0x3Cu);       /* 0x3B..0x3E: the ID, 0x3F: the version */
     const unsigned char id[4] = { (unsigned char)w, (unsigned char)(v >> 24), (unsigned char)(v >> 16), (unsigned char)(v >> 8) };
-    const int kind = n64rt_savedb_lookup((const char *)(uintptr_t)LAYOUT_SAVEDB, len, id, v & 0xFFu);
+    /* the file first (a line corrects anything), then the ROM's own homebrew header ("?ED?", n64rt_savedb.h) */
+    int kind = len ? n64rt_savedb_lookup((const char *)(uintptr_t)LAYOUT_SAVEDB, len, id, v & 0xFFu) : N64RT_SAVEDB_NONE;
+    const int from_file = kind != N64RT_SAVEDB_NONE;
+    if (!from_file) kind = n64rt_savedb_header(id, v & 0xFFu);
     s_eep_db_16k = kind == N64RT_SAVEDB_EEP16K;
     static const char *const names[] = { "not in the file", "eeprom4k", "eeprom16k", "sram", "flash", "none" };
-    n64rt_log("n64rt: save-type database of %lu bytes: %c%c%c%c version %lu is %s\n", (unsigned long)len,
+    if (!len && kind == N64RT_SAVEDB_NONE) { n64rt_log("n64rt: no save-type database: the EEPROM is 4 Kbit\n"); return; }
+    n64rt_log("n64rt: save-type database of %lu bytes: %c%c%c%c version %lu is %s%s\n", (unsigned long)len,
            id[0] >= 32 && id[0] < 127 ? id[0] : '?', id[1] >= 32 && id[1] < 127 ? id[1] : '?', id[2] >= 32 && id[2] < 127 ? id[2] : '?',
-           id[3] >= 32 && id[3] < 127 ? id[3] : '?', (unsigned long)(v & 0xFFu), names[kind]);
+           id[3] >= 32 && id[3] < 127 ? id[3] : '?', (unsigned long)(v & 0xFFu), names[kind],
+           from_file || kind == N64RT_SAVEDB_NONE ? "" : " (the ROM's homebrew header)");
 }
 static u32 s_eep_bytes;                 /* the EEPROM's part of the slot in use (0: the game has not spoken to one) */
 static void eep_use(u32 bytes)
@@ -766,14 +813,17 @@ static u8 s_pif_joy;                    /* the block holds commands */
  * mark, 37,987 for one controller read, 97,890 for four with one controller there -- 13,600, then 1,420 for each byte that
  * is no command (0x00, 0xFD, 0xFF, the end), 22,000 for a command a device answers, 18,000 for one nothing answers (the
  * timeout), 20,000 for the cartridge's; a command longer than a controller read's 5 bytes (a pak's block, 36) adds the
- * joybus's 32 us (2,000) for each byte more. */
+ * joybus's 32 us (2,000) for each byte more. A command forwarded to a real device on the SNAC port takes the figure above, or PIF_TREAL (the console's
+ * 22,000 for a controller read less its 5 bytes' line time) plus the time the wire really took (the SoC clocks the runtime waited for it), if that is more. */
 #define PIF_T0    13600u
 #define PIF_TSKIP 1420u
 #define PIF_TCMD(ok, ch, n) (((ch) == 4 ? 20000u : (ok) ? 22000u : 18000u) + ((n) > 5u ? ((n) - 5u) * 2000u : 0u))
+#define PIF_TREAL 10500u
 static u32 pif_run(void)
 {
     int ch = 0;
     u32 t = PIF_T0;
+    n64rt_snac_sync();                               /* (the setting, and who is on the SNAC port) */
     for (int i = 0; i < 63 && ch < 6; ) {
         u8 tx = s_pif[i];
         if (tx == 0xFEu) { t += PIF_TSKIP; break; }
@@ -785,6 +835,25 @@ static u32 pif_run(void)
         u8 *cmd = &s_pif[i + 2], *rep = cmd + tx;
         if (i + 2 + tx + rx > 63) break;
         int ok = 0;
+        if (ch < 4 && tx != 0 && n64rt_snac_present(ch)) {
+            /* a real device on the SNAC port: the game's own command bytes go to it and its raw reply, with its own CRC byte, comes back as it
+             * is; the "no response" flag (0x80, below) is the wire's timeout, 0x40 a reply that was short. The time is the console's figure for
+             * the command or, if the wire took longer, the wire's own (the clocks the runtime waited). The game's Count does not run while the
+             * monitor does, so the game sees none of the wait itself: the time the SI hands it is the whole of the console's. */
+            u32 got = 0;
+            const int r = n64rt_snac_xfer(ch, cmd, tx, rep, rx, &got);
+            const u32 w = n64rt_snac_wait_take();
+            ok = got != 0;
+            if (ok && (r & 2)) s_pif[i + 1] |= 0x40u;
+            if (!ok) s_pif[i + 1] |= 0x80u;
+            {   /* the console's figure for the command, or the wire's own time if a device is slower than that */
+                const u32 c = PIF_TCMD(ok, ch, (u32)tx + rx), r = PIF_TREAL + w;
+                t += r > c ? r : c;
+            }
+            i += 2 + tx + rx;
+            ch++;
+            continue;
+        }
         if (ch < 4 && pad_there(ch)) {
             const int pak = n64rt_pak_kind(ch) != N64RT_PAK_NONE;
             if ((cmd[0] == 0x00u || cmd[0] == 0xFFu) && rx >= 3) { rep[0] = 0x05; rep[1] = 0x00; rep[2] = pak ? 0x01 : 0x02; ok = 1; }   /* a pad, its pak */
@@ -966,8 +1035,8 @@ static int si_write(u32 pa, u32 v)
 #define PFS_ERR_NOPACK 1
 /* ---- EEPROM: the Pocket's save slot ------------------------------------------
  * A 4-Kbit EEPROM (64 blocks of 8 bytes) on data.json's slot 1 ("Save":
- * nonvolatile, 0x200 bytes at bridge 0x07320000 = SDRAM 0x43320000, in the
- * saves' part of the SDRAM -- lang/mips/include/layout.h; 0xFF when there is
+ * nonvolatile, 0x200 bytes at bridge 0x07320000 = PSRAM window 0x34140000, in the
+ * saves' part of PSRAM -- lang/mips/include/layout.h; 0xFF when there is
  * no file yet, an erased EEPROM). The Pocket writes the .sav there before the
  * core starts and reads it back into the file when the core quits or the
  * Pocket sleeps, so the game just uses that memory (as Super Mirlo 64's
@@ -1244,8 +1313,8 @@ int n64rt_hw_write(u32 addr, u32 v)
         return 1;
     }
 #endif
-    if (pa < 0x04000000u || pa >= 0x04900000u) return 0;
-    hw_note("writes (ignored)", addr);           /* the RCP's registers: the runtime's, not the game's */
+    if (pa < 0x04000000u || pa >= 0x1FC00000u) return 0;
+    hw_note("writes (ignored)", addr);           /* the RCP's registers: the runtime's, not the game's; the cartridge's bus: its ROM ignores a write */
     return 1;
 }
 
@@ -1254,7 +1323,9 @@ void n64rt_io_init(void)
     n64rt_eeprom_init();
     eep_db_init();
     ctrl_init();
+    n64rt_cheat_init();
     n64rt_pak_init();
+    n64rt_snac_sync();                                   /* (after the cartridge slot's owner is known) */
     extern void n64rt_audio_init(void), n64rt_gfx_init(void);
     n64rt_audio_init();
     n64rt_gfx_init();
@@ -1327,7 +1398,18 @@ void n64rt_mi_init(void)
     __asm__ volatile("mfc0 %0, $7" : "=r"(m));
     /* (bit 10, written with bit 11: the game's RDRAM is 4 MiB -- the console without its Expansion Pak, the core's setting:
      * the game's accesses to the upper half come here, and are answered as RDRAM that is not there, n64rt_os.c emulate_hw) */
-    m = (m & 3u) | 0x300u | 0x800u | (n64rt_game->mem_size <= 0x400000u ? 0x400u : 0u);
+    /* (bit 12, written with bit 13: 0x2000_0000 - 0x4FFF_FFFF are the game's mapped addresses while it runs -- not the monitor
+     * level, not code of the runtime's with Status bit 4 --, as the rest of the VR4300's KUSEG: a game
+     * can map an overlay at 0x4000_0000 and run it there. A core without it reads the bit 0 and keeps them physical) */
+    /* (bit 14, written with bit 15: the game's word accesses to the SP's registers, SP_PC and the DPC's -- but its stores of
+     * DPC_STATUS, whose CLR_CLOCK_CTR keeps DPC_CLOCK here -- are the RSP's host port's, no trap: rcp_read_ / rcp_write_ pass
+     * them on as they are. A build that marks the game's tasks for the simulation (RSPDUMP) watches those writes, and keeps them) */
+#ifdef N64RT_RSPDUMP
+    const u32 sp_hw = 0x8000u;
+#else
+    const u32 sp_hw = 0xC000u;
+#endif
+    m = (m & 3u) | 0x300u | 0x800u | (n64rt_game->mem_size <= 0x400000u ? 0x400u : 0u) | 0x3000u | sp_hw;
     __asm__ volatile("mtc0 %0, $7" :: "r"(m));
     __asm__ volatile("mfc0 %0, $7" : "=r"(m));
     if (!(m & 0x100u)) return;
@@ -1351,13 +1433,16 @@ u32 n64rt_si_hw(void) { return s_si_hw; }
  * joybus commands on the copy (pif_run, as the software SI's) or answer the challenge, write back the words that changed, and say
  * the PIF is done: IO busy clears, and an RD64B that waited goes on once the console's time for those commands is over (SIDONE's
  * value: a game whose controller thread polls in a loop must leave its other threads that time; a challenge, 0). */
+u32 n64rt_si_joy;                       /* the PIF has run a block's commands: rcp_si.sv's `joy` is set (a save state keeps it) */
 void n64rt_si_hw_event(void)
 {
     u32 orig[16];
     for (int i = 0; i < 16; i++) orig[i] = s_pif_w[i] = hw_rd(PIF_RAM + 4u * (u32)i);
     u32 t = 0;
     if (s_pif[63] & 2u) pif_challenge();             /* (the status byte keeps that bit: a challenge, not commands) */
-    else t = pif_run();
+    else {
+        t = pif_run(); n64rt_si_joy = 1;
+    }
     for (int i = 0; i < 16; i++) if (s_pif_w[i] != orig[i]) hw_wr(PIF_RAM + 4u * (u32)i, s_pif_w[i]);
     monitor_sidone_write(t < 0x3FFFFu ? t : 0x3FFFFu);
 }
@@ -1377,6 +1462,7 @@ void n64rt_vi_hw_event(void)
     if (xs) s_vi_xs = xs;
     if (hs) s_vi_hs = hs;                              /* (0: osViBlack) */
     s_vi_width = s_vi_width_cur = w;
+    s_vi_px32 = s_vi_px32_cur = (hw_rd(0x04400000u) & 3u) == 3u;   /* VI_STATUS type 3: 32-bit pixels (rcp_vi.sv: a change of it wakes this too) */
     vi_width_gamma();
     {
         const u32 bytes = vi_pic_bytes(), lim = n64rt_game->mem_size + 0x1000u;
@@ -1423,6 +1509,8 @@ static inline u32 rsp_rd(u32 off) { return *(volatile u32 *)(uintptr_t)(0x200000
  * view of it, from the SoC's uptime counter. */
 static u32 s_dpc_clk0;
 static u32 s_pi_wr_len;                 /* PI_WR_LEN as a read gives it (pi_advance, below) */
+/* (n64rt_state.c) a save state put back: the SoC's clock is that much further on than the state's runtime had it */
+void n64rt_io_rebase(u32 cycles) { s_dpc_clk0 += cycles; }
 static u32 dpc_clock(void)
 {
     if (n64rt_game && n64rt_game->cic == 6105u) return 0u;
@@ -1458,14 +1546,83 @@ static void mon_field_log(void)
               (unsigned long)n64rt_mon_codes[10], (unsigned long)mi_intr(), (unsigned long)s_mi_mask, (unsigned long)s_mon_line,
               (unsigned long)(monitor_level_read() & 1u), (unsigned long)n64rt_mon_epc);
     rcp_hist_log();
-    { extern void n64rt_ri_hist_log(void); n64rt_ri_hist_log(); }
 }
 #endif
 
+#if defined(N64RT_OWN) && defined(N64RT_RSP)
+/* The debug aids (the fork's "Debug" menu list, interact1[9:5]): the frame rate as a number, and a graph of the game CPU, the RSP and the RDP
+ * sampled at each tick, drawn into the frame buffer the VI shows (n64rt_dbg.h). */
+#include "n64rt_dbg.h"
+u32 n64rt_mon_pc(void);
+int n64rt_rsp_running(void);
+static n64rt_dbg_t s_dbg;
+static void dbg_tick(void)
+{
+    const u32 opt = (apf_interact_interact1_read() >> 5) & 3u;     /* the Debug list: bit 0 the frame rate, bit 1 the graph */
+    if (!opt) return;
+    const u32 type = hw_rd(0x04400000u) & 3u, org = hw_rd(0x04400004u) & 0x007FFFFFu, width = hw_rd(0x04400008u) & 0xFFFu;
+    /* the frames the game showed: changes of VI_ORIGIN between two ticks (the VI is in hardware: n64rt_swaps is the software VI's) */
+    static u32 s_prev_org, s_frames, s_fps_ticks, s_fps_frames0, s_fps;
+    if (org && org != s_prev_org) { s_prev_org = org; s_frames++; }
+    if (++s_fps_ticks >= 240u) { s_fps = s_frames - s_fps_frames0; s_fps_frames0 = s_frames; s_fps_ticks = 0; }   /* about a second */
+    if (opt & 2u) {
+        const u32 pc = n64rt_mon_pc(), pa = pc & 0x1FFFFFFFu;
+        int busy = 1;
+        if ((pc >> 29) >= 4u && (pc >> 29) <= 5u && pa >= 4u && pa < 0x00800000u) busy = !n64rt_dbg_idle(hw_rd(pa), hw_rd(pa - 4u));
+        n64rt_dbg_sample(&s_dbg, busy, n64rt_rsp_running(), !rdp_status_idle_read(), s_frames);
+    }
+    if (type < 2u || !width) return;
+    /* The picture is drawn once into a scratch buffer (cached RAM, no frame buffer's stride): when a column is added, the rate changes or the
+     * pixel format does. A tick only copies its rows into the frame buffers (uncached): drawing the graph afresh into each, every tick,
+     * took the game down to 8 fps. */
+    const int b32 = type == 3u;
+    static u32 s_gfx[N64RT_DBG_BANDS * N64RT_DBG_BAND * N64RT_DBG_COLS], s_num[10u * N64RT_DBG_COLS];
+    static u32 s_gfx_head = ~0u, s_gfx_fmt = ~0u, s_num_fps = ~0u, s_num_fmt = ~0u;
+    if ((opt & 2u) && (s_gfx_head != s_dbg.head || s_gfx_fmt != (u32)b32)) {
+        n64rt_dbg_draw(&s_dbg, s_gfx, N64RT_DBG_COLS, b32, 0u, 0u);
+        s_gfx_head = s_dbg.head; s_gfx_fmt = (u32)b32;
+    }
+    if ((opt & 1u) && (s_num_fps != s_fps || s_num_fmt != (u32)b32)) {
+        n64rt_dbg_draw_number(s_num, N64RT_DBG_COLS, b32, 0u, 0u, s_fps);
+        s_num_fps = s_fps; s_num_fmt = (u32)b32;
+    }
+    if (!b32 && (width & 1u)) return;                                  /* (as the drawing: an odd stride is skipped) */
+    static u32 s_dbg_phase;
+    if ((s_dbg_phase++ & 3u) != 0u) return;                            /* sampled at every tick, shown once a field (the debug aids must not slow the game) */
+    const u32 wpr = b32 ? N64RT_DBG_COLS : N64RT_DBG_COLS / 2u;       /* words a scratch row */
+    /* into the frame buffer the VI shows alone (the origin). The ring of the ones the game handed the VI lately kept the overlay in more of the
+     * fields, but an origin the game uses for something else for a moment (Star Fox) is not a buffer to write into: it froze the picture. */
+    u32 fbs[1] = { org };
+    for (u32 k = 0; k < 1u; k++) {
+        if (!fbs[k]) continue;
+        /* a buffer the overlay can write: word aligned (a game's origin need not be: an unaligned word store is an address error, and the
+         * runtime halts the game) and the rows it reaches inside the 8 MiB */
+        if ((fbs[k] & 3u) || fbs[k] + (46u + 10u) * width * (b32 ? 4u : 2u) > 0x00800000u) continue;
+        volatile u32 *fb = (volatile u32 *)(uintptr_t)(0xA0000000u | fbs[k]);
+        if (opt & 2u) {
+            for (u32 r = 0; r < N64RT_DBG_BANDS * N64RT_DBG_BAND; r++) {
+                volatile u32 *row = fb + (b32 ? (12u + r) * width + 4u : ((12u + r) * width + 4u) / 2u);
+                for (u32 x = 0; x < wpr; x++) row[x] = s_gfx[r * wpr + x];
+            }
+        }
+        if (opt & 1u) {
+            const u32 y0 = (opt & 2u) ? 46u : 12u, nw = b32 ? 22u : 11u;
+            for (u32 r = 0; r < 10u; r++) {
+                volatile u32 *row = fb + (b32 ? (y0 + r) * width + 4u : ((y0 + r) * width + 4u) / 2u);
+                for (u32 x = 0; x < nw; x++) row[x] = s_num[r * wpr + x];
+            }
+        }
+    }
+}
+#else
+static inline void dbg_tick(void) { }
+#endif
 /* the monitor's wake-up: what the hardware has seen */
 void n64rt_vi_hw_event(void);
 void n64rt_ai_hw_event(void);
 void n64rt_si_hw_event(void);
+void n64rt_state_event(void);
+void n64rt_state_poll(void);
 void n64rt_rcp_events(void)
 {
     u32 pend = monitor_pend_read();
@@ -1485,6 +1642,7 @@ void n64rt_rcp_events(void)
         }
     }
     if (pend & 4u) {                                  /* a tick */
+        dbg_tick();
         if (s_vi_hw) {
             /* (no field wakes the monitor: its count follows the ticks, 262,144 SoC cycles each, a field 1,042,710 -- the console's
              * 59.940 Hz: 4096 * 262,144 / 1,042,710 = 1029.8; it was 1,045,440 and 1027 -- and the frame buffers the game has
@@ -1511,6 +1669,9 @@ void n64rt_rcp_events(void)
         if (s_ai_hw) n64rt_ai_hw_event();             /* (the AI in hardware: bit 3 is a write of AI_DACRATE, not a SYNC FULL) */
         else if (!s_mi_hw) s_mi_sw |= MI_DP;          /* SYNC FULL */
     }
+    if (pend & 4u) n64rt_state_poll();                /* (whether the Pocket may ask for a save state) */
+    if (pend & 4u) n64rt_restart_poll();              /* the core's "Restart Game" action (n64rt_restart.c): does not return when it was chosen */
+    if (pend & 32u) n64rt_state_event();              /* the Pocket asks for a save state, or for its load (n64rt_state.c) */
 }
 static u32 vi_current(void)
 {
@@ -1542,6 +1703,23 @@ static void rcp_hist_log(void)
         }
 }
 #endif
+/* PI_DRAM_ADDR as a read gives it: the address the DMA has got to. On the console it advances as the PI writes, and an open-source libdragon's
+ * in-place decompressor of a file it is still loading (decompress_*_full_inplace, run beside the DMA) reads it, and PI_STATUS, to know how much of
+ * the compressed stream is there. A DMA by the engine is over later than the write that starts it, so while it runs the register is the end of the
+ * DMA less the words the engine has still to move (rounded down to 8 bytes, as the PI's blocks), not the end the bookkeeping (pi_advance) leaves
+ * at once: that told such a decoder the whole stream was in, and it read what was not yet there. */
+static u32 s_pi_dma_end;                    /* the RDRAM address the engine's DMA ends at (a write into the RDRAM), while it runs */
+static u32 pi_dram_addr_now(void)
+{
+    if (s_pi_hw) {
+        const u32 pl = monitor_pilen_read();
+        if (pl >> 31) {
+            const u32 left = (pl & 0x1FFFFFu) << 2, end = s_pi_dma_end;
+            return (end - left) & ~7u;
+        }
+    }
+    return n64rt_pi_regs[0];
+}
 static int rcp_read_(u32 pa, u32 *v);
 static int rcp_read(u32 pa, u32 *v)
 {
@@ -1559,6 +1737,10 @@ static int rcp_read_(u32 pa, u32 *v)
      * A 0 read here is a drive that is there to a game that looks for one: it starts the drive's manager and waits for it for
      * ever (LeoCJCreateLeoManager's `while (status == 8)`), after reading its font from the drive's ROM -- a black screen. */
     if (pa >= 0x05000000u && pa < 0x08000000u) { *v = (pa & 0xFFFFu) << 16 | (pa & 0xFFFFu); return 1; }
+    /* The RDRAM chips' registers (0x03F0_0000 - 0x03FF_FFFF: the broadcast and each chip's block): the IPL3 set them up, and a game that
+     * looks reads 0 (libdragon's entropy pool reads two of each chip's, 0x03F0_0200 and 0x03F0_0600, at its start-up: an address error there
+     * was a crash screen before the game's main). */
+    if (pa >= 0x03F00000u && pa < 0x04000000u) { *v = 0; return 1; }
     /* what is not there (the bus's other addresses, the PIF's ROM): a read is told 0 */
     if ((pa >= 0x04900000u && pa < 0x10000000u) || (pa >= 0x1FC00000u && !(pa >= 0x1FC007C0u && pa < 0x1FC00800u))) { *v = 0; return 1; }
     if (pa < 0x04000000u || pa >= 0x04900000u) return 0;
@@ -1602,7 +1784,7 @@ static int rcp_read_(u32 pa, u32 *v)
     case 0x046:
         if (o == 0x10u && s_pi_hw) *v = hw_rd(pa);                    /* PI_STATUS: the engine's */
         else if (o == 0x10u) *v = (s_mi_sw & MI_PI) ? 0u : 0u;        /* PI_STATUS: never busy */
-        else if (o == 0x00u) *v = n64rt_pi_regs[0] & 0x00FFFFFEu;     /* PI_DRAM_ADDR: 24 bits, even */
+        else if (o == 0x00u) *v = pi_dram_addr_now() & 0x00FFFFFEu;    /* PI_DRAM_ADDR: 24 bits, even */
         else if (o == 0x04u) *v = n64rt_pi_regs[1] & 0xFFFFFFFEu;     /* PI_CART_ADDR: even */
         else if (o == 0x08u) *v = 0x7Fu;                              /* PI_RD_LEN reads 0x7F */
         else if (o == 0x0Cu) *v = s_pi_wr_len;                        /* PI_WR_LEN: the last block's residual */
@@ -1620,7 +1802,7 @@ static void vi_write(u32 o, u32 v)
     if (o >= 0x38u) return;
     s_vi[o >> 2] = v;
     switch (o) {
-    case 0x00: s_vi_gamma = (v >> 3) & 1u; break;                    /* VI_STATUS: VI_CTRL_GAMMA_ON */
+    case 0x00: s_vi_gamma = (v >> 3) & 1u; s_vi_px32 = (v & 3u) == 3u; break;   /* VI_STATUS: VI_CTRL_GAMMA_ON; type 3, 32-bit pixels (taken at the field) */
     case 0x04:
 #ifdef N64RT_DEBUG
         {   /* (when in the field, in SoC cycles from the field event, the game's VI_ORIGIN write lands: the scan-out latches 19,799 cycles after it) */
@@ -1666,8 +1848,8 @@ static u32 pi_wr_bytes(u32 pa, u32 len)
     const u32 n = (len & 0x00FFFFFFu) + 1u;
     return n <= 126u && n <= 0x800u - (pa & 0x7FFu) ? n : (n + 1u) & ~1u;
 }
-/* A cartridge DMA by the engine, if it can do it (1): words of the SDRAM to words of the SDRAM. Into the RDRAM from the ROM
- * (MONITOR.ID bit 7: its first 32 MiB from the PSRAM, PISRC bit 25) and, with PI2 (MONITOR.ID bit 6), from a cartridge address 2 mod 4,
+/* A cartridge DMA by the engine, if it can do it (1): words between SDRAM and PSRAM. Into RDRAM from the ROM
+ * (the first 30 MiB from PSRAM, PISRC bit 25) and, with PI2 (MONITOR.ID bit 6), from a cartridge address 2 mod 4,
  * of any length, and from domain 2 (the save's memory; a FlashRAM's array, or its status words); from the RDRAM into
  * domain 2 (an SRAM, a FlashRAM's page buffer). Without PI2 only whole words, word-aligned at both ends, from the ROM. It
  * ends in the PI interrupt, the engine's. The game's D-cache lines over an RDRAM destination go first: the engine writes
@@ -1675,22 +1857,24 @@ static u32 pi_wr_bytes(u32 pa, u32 len)
 static int pi_hw_dma(int rd, u32 dev, u32 pa, u32 size)
 {
     const u32 cpa = dev & 0x1FFFFFFFu, rdram = N64RT_RDRAM_SDRAM + pa;
-    u32 src = 0, dst = 0, ps = 0;
+    u32 src = 0, dst = 0, ps = 0, ps_dst = 0;
     if (size == 0u || (pa & 3u) || pa + size > 0x800000u || (size >> 2) >= (1u << 21) - 1u) goto soft;
     if (cpa >= 0x08000000u && cpa < 0x10000000u) {                   /* domain 2: the save */
         if (!s_pi2_hw) goto soft;
         if (s_d2 == D2_NONE) d2_use(D2_SRAM);
         const u32 a = d2_engine_addr(rd, (cpa - 0x08000000u) & (D2_WINDOW - 1u), size);
         if (!a) goto soft;
-        if (rd) dst = a; else src = a;
+        /* Domain 2's backing memory is the raw PSRAM window. */
+        if (rd) { dst = 0x40000000u + (a - 0x34000000u); ps_dst = 1u; }
+        else { src = 0x40000000u + (a - 0x34000000u); ps = 1u; }
     } else if (!rd && cpa >= 0x10000000u && cpa < 0x1FC00000u) {    /* the ROM */
         u32 off = cpa - 0x10000000u;
         if (size > n64rt_game->rom_size || off > n64rt_game->rom_size - size) goto soft;
-        /* (the core's own placement, the ROM at 1 MiB: its first 32 MiB in the PSRAM -- the word the SDRAM's would be, its 23
-         * low bits --, the rest in the SDRAM from 1 MiB; a copy across 32 MiB stays the runtime's) */
+        /* ROM offsets below 30 MiB are in PSRAM; offsets thereafter are in SDRAM.
+         * A DMA crossing the split uses the runtime's copy path. */
         if (!s_rom64_hw || n64rt_game->rom_sdram != 0x40100000u) goto soft;
-        if (off + size <= N64RT_ROM_PSRAM_MAX) { ps = 1u; src = 0x40100000u + off; }
-        else if (off >= N64RT_ROM_PSRAM_MAX) src = 0x40100000u + (off - N64RT_ROM_PSRAM_MAX);
+        if (off + size <= N64RT_ROM_SPLIT) { ps = 1u; src = 0x40200000u + off; }
+        else if (off >= N64RT_ROM_SPLIT) src = 0x40000000u + off - 0x01D00000u;
         else goto soft;
     } else goto soft;
     if (rd) src = rdram; else dst = rdram;
@@ -1700,7 +1884,7 @@ static int pi_hw_dma(int rd, u32 dev, u32 pa, u32 size)
         if (n64rt_gfx_quiesce && fb_overlaps(pa, size)) n64rt_gfx_quiesce();
         flush_cpu_dcache_range(K0P(pa), size);
     }
-    monitor_pidst_write((dst - 0x40000000u) >> 2);                    /* (an RDRAM word: 0xE0_0000 + its word, which a core without
+    monitor_pidst_write(((dst - 0x40000000u) >> 2) | (ps_dst << 25));                    /* (an RDRAM word: 0xE0_0000 + its word, which a core without
                                                                        * PI2 takes as its 21 bits) */
     monitor_pisrc_write((((src - 0x40000000u) >> 2) & 0x00FFFFFFu) | ((src >> 1) & 1u) << 24 | ps << 25);
     monitor_pilen_write(s_pi2_hw ? ((size + 3u) >> 2) | (size & 3u) << 22 : size >> 2);
@@ -1733,7 +1917,7 @@ static void pi_start(int rd, u32 len)
 #ifdef N64RT_OWN
     if (!rd) n64rt_tlb_frames_loaded(pa, size);
 #endif
-    if (s_pi_hw && pi_hw_dma(rd, dev, pa, size)) return;
+    if (s_pi_hw && pi_hw_dma(rd, dev, pa, size)) { s_pi_dma_end = pa + ((size + 3u) & ~3u); return; }
     if (!rd) (void)pi_copy(dev, K0P(pa), size, OS_READ);
     else if (is_flash(dev)) d2_copy(dev, K0P(pa), size, OS_WRITE);
     else n64rt_log("n64rt: PI_RD_LEN %08lx -> cartridge %08lx: not done\n", (unsigned long)len, (unsigned long)dev);
@@ -1754,6 +1938,7 @@ static int rcp_write_(u32 pa, u32 v)
 #ifdef N64RT_TLBPROF
     if (pa == 0x04900004u) { ctrl_scratch_write(v); return 1; }       /* (tlb_bench's marks: the simulation's CPUSTAT marks, 0xA5 / 0xA6) */
 #endif
+    if (pa >= 0x03F00000u && pa < 0x04000000u) return 1;             /* (the RDRAM chips' registers: a write is taken, a read tells 0) */
     if ((pa >= 0x04900000u && pa < 0x10000000u) || (pa >= 0x1FC00000u && !(pa >= 0x1FC007C0u && pa < 0x1FC00800u))) return 1;
     if (pa < 0x04000000u || pa >= 0x04900000u) return 0;
     u32 blk = pa >> 20, o = pa & 0xFFFFFu;

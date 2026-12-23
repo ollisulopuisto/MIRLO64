@@ -2,13 +2,22 @@ name: Build MIRLO64 (patched v0.1)
 
 on:
   workflow_dispatch:
+    inputs:
+      seeds:
+        description: "JSON list of fitter seeds to try, e.g. [16] (default: the list in the matrix below)"
+        required: false
+        default: ""
+      reuse_run:
+        description: "Run id whose closed bitstream (its mirlo64-release artifact) to reuse: no fits, only the runtime and the package (for a change with no RTL in it)"
+        required: false
+        default: ""
   push:
     branches: [patched-v0.1]
 
 env:
   QUARTUS_CACHE_KEY: quartus-lite-25.1std.0.1129-cyclonev-v2
-  # Seeds to try, one runner each. v0.1's README says 12, 27, 5 closed timing for the
-  # unpatched design; docs/mips.md lists 20, 3, 41 as closing in earlier fits (34 and 9 fail).
+  # Seeds to try, one runner each. 23, 15 and 11 closed on 2026-12-23 (+0.040, +0.038 and +0.008 ns);
+  # the others came closest.
   # The upstream merge changes RTL, so closure per seed may differ: more seeds are tried.
 
 jobs:
@@ -29,6 +38,13 @@ jobs:
         run: python3 lang/n64rt/test/pad_test.py | tee pad_test.log
       - name: ctrl_test
         run: python3 lang/n64rt/test/ctrl_test.py | tee -a pad_test.log
+      - name: Tests of the build and report tools
+        run: |
+          for d in tools tools/area2 sim/rsp sim/geom_full/tools; do
+            (cd "$d" && python3 -m unittest -v $(ls test_*.py | sed 's/\.py$//'))
+          done
+      - name: dbg_test (the debug graph)
+        run: python3 lang/n64rt/test/dbg_test.py | tee -a pad_test.log
       - name: interact_test (mirlo_regs under Icarus)
         run: |
           sh sim/interact/run.sh 2>&1 | grep -v 'sorry.*constant selects' | tee -a pad_test.log
@@ -49,9 +65,15 @@ jobs:
             n64rt.sys
             pkg/pocket/Cores/tortuga.Mirlo64/interact.json
             pad_test.log
+      # the one image a fit needs that only a MIPS compiler makes (for a fit on a machine without one: tools/winfit/)
+      - uses: actions/upload-artifact@v4
+        with:
+          name: boot-rom
+          path: lang/mips/boot/build/boot.hex
 
   quartus-cache:
     name: Download and cache Quartus installers
+    if: ${{ inputs.reuse_run == '' }}
     runs-on: ubuntu-22.04
     steps:
       - uses: actions/checkout@v4
@@ -69,12 +91,13 @@ jobs:
   fit:
     name: Fit seed ${{ matrix.seed }}
     needs: quartus-cache
+    if: ${{ inputs.reuse_run == '' }}
     runs-on: ubuntu-22.04
     timeout-minutes: 300
     strategy:
       fail-fast: false
       matrix:
-        seed: [12, 27, 5, 20, 3, 41, 1, 7, 2, 4, 6, 8, 9, 10, 11, 13]
+        seed: ${{ fromJSON(inputs.seeds || '[23, 15, 11, 8, 16, 2, 27, 10, 13, 1, 12, 7]') }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -103,7 +126,13 @@ jobs:
           sed -i "s/^set_global_assignment -name SEED .*/set_global_assignment -name SEED ${{ matrix.seed }}/" projects/mirlo.qsf
           grep -n 'name SEED' projects/mirlo.qsf
           cd projects
+          set -o pipefail
           "$QUARTUS_BIN/quartus_sh" --flow compile mirlo 2>&1 | tee ../compile.log | tail -n 40
+      - name: What did not fit
+        if: failure()
+        run: |
+          grep -E "^ *Error|LABs?|Logic utilization" compile.log | head -30 || true
+          grep -hE "Logic utilization|Total LABs|ALMs needed|Difficulty" projects/output_files/*.fit.rpt | head -20 || true
       - name: Timing closure check
         id: closure
         run: |
@@ -135,7 +164,13 @@ jobs:
   release:
     name: Package release zip
     needs: [software, fit]
-    if: ${{ !cancelled() && needs.software.result == 'success' }}
+    # fit is skipped when reusing a run (reuse_run set): then release still runs and packages
+    # the reused bitstream. When not reusing, fit ran and release picks the best closing seed. A
+    # seed that doesn't close reports closed=false; one that doesn't fit fails its job, and must
+    # not keep the others' result from being packaged (no closing seed: release fails). always() lets
+    # release run even when fit was skipped on the reuse path; needs.software.result and the
+    # reuse_run / needs.fit.result checks below keep it from running when it shouldn't.
+    if: ${{ always() && !cancelled() && needs.software.result == 'success' && (inputs.reuse_run != '' || needs.fit.result == 'success' || needs.fit.result == 'failure') }}
     runs-on: ubuntu-22.04
     steps:
       - uses: actions/checkout@v4
@@ -144,10 +179,20 @@ jobs:
           name: runtime
           path: runtime
       - uses: actions/download-artifact@v4
+        if: ${{ inputs.reuse_run == '' }}
         with:
           pattern: fit-*-closed-true
           path: fits
+      - name: Reuse the bitstream of another run
+        if: ${{ inputs.reuse_run != '' }}
+        uses: actions/download-artifact@v4
+        with:
+          name: mirlo64-release
+          run-id: ${{ inputs.reuse_run }}
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          path: prev
       - name: Pick the closing seed with the best slack
+        if: ${{ inputs.reuse_run == '' }}
         run: |
           ls -R fits || true
           best=""; bw=-999
@@ -163,13 +208,20 @@ jobs:
           { echo "seed: $(cat $best/seed.txt)"; echo "worst slack (ns, all corners): $bw"; cat "$best/closure.txt"; } > release/BUILD_INFO.txt
       - name: Package
         run: |
-          python3 tools/package_bitstream.py mirlo.rbf mirlo.rev
+          if [ -n "${{ inputs.reuse_run }}" ]; then
+            mkdir -p release; cp prev/mirlo.rev mirlo.rev
+            { echo "bitstream reused from run ${{ inputs.reuse_run }} (no fits in this run):"; cat prev/BUILD_INFO.txt; } > release/BUILD_INFO.txt
+          else
+            python3 tools/package_bitstream.py mirlo.rbf mirlo.rev
+          fi
           cp runtime/n64rt.sys .
-          python3 tools/make_release.py mirlo.rev n64rt.sys tortuga.Mirlo64_0.1.zip
-          cp mirlo.rev n64rt.sys tortuga.Mirlo64_0.1.zip release/
+          version=$(python3 -c "import json; print(json.load(open('pkg/pocket/Cores/tortuga.Mirlo64/core.json'))['core']['metadata']['version'])")
+          zip="tortuga.Mirlo64_${version}-fork.${GITHUB_RUN_NUMBER}.zip"
+          python3 tools/make_release.py mirlo.rev n64rt.sys "$zip"
+          cp mirlo.rev n64rt.sys "$zip" release/
           cp runtime/pkg/pocket/Cores/tortuga.Mirlo64/interact.json release/interact.json
           cp runtime/pad_test.log release/
-          unzip -l tortuga.Mirlo64_0.1.zip
+          unzip -l "$zip"
           ls -l release
       - uses: actions/upload-artifact@v4
         with:

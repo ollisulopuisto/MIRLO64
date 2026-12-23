@@ -73,6 +73,18 @@
 #define CSR_APF_BRIDGE_HOST_STATE_RESET_N_SIZE 1
 #define CSR_APF_BRIDGE_HOST_STATE_LOADED_OFFSET 1
 #define CSR_APF_BRIDGE_HOST_STATE_LOADED_SIZE 1
+#define CSR_APF_BRIDGE_SAVESTATE_OFS 0x138
+#define CSR_APF_BRIDGE_SAVESTATE_ADDR (CSR_BASE + 0x138)
+#define CSR_APF_BRIDGE_SAVESTATE_SIZE 1
+#define CSR_APF_BRIDGE_SAVESTATE_SUPPORTED_OFFSET 0
+#define CSR_APF_BRIDGE_SAVESTATE_SUPPORTED_SIZE 1
+#define CSR_APF_BRIDGE_SAVESTATE_SAVE_OFFSET 1
+#define CSR_APF_BRIDGE_SAVESTATE_SAVE_SIZE 1
+#define CSR_APF_BRIDGE_SAVESTATE_LOAD_OFFSET 2
+#define CSR_APF_BRIDGE_SAVESTATE_LOAD_SIZE 1
+#define CSR_APF_BRIDGE_SAVESTATE_DONE_OFS 0x13c
+#define CSR_APF_BRIDGE_SAVESTATE_DONE_ADDR (CSR_BASE + 0x13c)
+#define CSR_APF_BRIDGE_SAVESTATE_DONE_SIZE 1
 
 /* APF_INPUT */
 #define CSR_APF_INPUT_BASE (CSR_BASE + 0x200)
@@ -138,12 +150,15 @@
 #define CSR_APF_INTERACT_INTERACT2_SHIFT_DPAD_SIZE 5
 #define CSR_APF_INTERACT_INTERACT2_DPAD_KEYS_OFFSET 15
 #define CSR_APF_INTERACT_INTERACT2_DPAD_KEYS_SIZE 5
-#define CSR_APF_INTERACT_INTERACT2_SPARE_OFFSET 20
-#define CSR_APF_INTERACT_INTERACT2_SPARE_SIZE 5
+#define CSR_APF_INTERACT_INTERACT2_STICKS_OFFSET 20
+#define CSR_APF_INTERACT_INTERACT2_STICKS_SIZE 5
 #define CSR_APF_INTERACT_INTERACT2_ACT_A_OFFSET 28
 #define CSR_APF_INTERACT_INTERACT2_ACT_A_SIZE 1
 #define CSR_APF_INTERACT_INTERACT2_ACT_B_OFFSET 29
 #define CSR_APF_INTERACT_INTERACT2_ACT_B_SIZE 1
+#define CSR_APF_INTERACT_INTERACT3_OFS 0x314
+#define CSR_APF_INTERACT_INTERACT3_ADDR (CSR_BASE + 0x314)
+#define CSR_APF_INTERACT_INTERACT3_SIZE 1
 
 /* APF_VIDEO */
 #define CSR_APF_VIDEO_BASE (CSR_BASE + 0x400)
@@ -200,34 +215,34 @@
 #define CSR_MAILBOX_GEOM_RUN_ADDR (CSR_BASE + 0x61c)
 #define CSR_MAILBOX_GEOM_RUN_SIZE 1
 
-/* MRDP */
-#define CSR_MRDP_BASE (CSR_BASE + 0x700)
-#define CSR_MRDP_CMD_DATA_OFS 0x700
-#define CSR_MRDP_CMD_DATA_ADDR (CSR_BASE + 0x700)
-#define CSR_MRDP_CMD_DATA_SIZE 1
-#define CSR_MRDP_CMD_STATUS_OFS 0x704
-#define CSR_MRDP_CMD_STATUS_ADDR (CSR_BASE + 0x704)
-#define CSR_MRDP_CMD_STATUS_SIZE 1
-#define CSR_MRDP_CMD_STATUS_LEVEL_OFFSET 0
-#define CSR_MRDP_CMD_STATUS_LEVEL_SIZE 12
-#define CSR_MRDP_CMD_STATUS_FULL_OFFSET 12
-#define CSR_MRDP_CMD_STATUS_FULL_SIZE 1
-#define CSR_MRDP_CMD_DROPPED_OFS 0x708
-#define CSR_MRDP_CMD_DROPPED_ADDR (CSR_BASE + 0x708)
-#define CSR_MRDP_CMD_DROPPED_SIZE 1
-#define CSR_MRDP_SYNC_COUNT_OFS 0x70c
-#define CSR_MRDP_SYNC_COUNT_ADDR (CSR_BASE + 0x70c)
-#define CSR_MRDP_SYNC_COUNT_SIZE 1
-#define CSR_MRDP_LOAD_COUNT_OFS 0x710
-#define CSR_MRDP_LOAD_COUNT_ADDR (CSR_BASE + 0x710)
-#define CSR_MRDP_LOAD_COUNT_SIZE 1
-#define CSR_MRDP_STATUS_OFS 0x714
-#define CSR_MRDP_STATUS_ADDR (CSR_BASE + 0x714)
-#define CSR_MRDP_STATUS_SIZE 1
-#define CSR_MRDP_STATUS_IDLE_OFFSET 0
-#define CSR_MRDP_STATUS_IDLE_SIZE 1
-#define CSR_MRDP_STATUS_UNKNOWN_OPS_OFFSET 16
-#define CSR_MRDP_STATUS_UNKNOWN_OPS_SIZE 16
+/* RDP */
+#define CSR_RDP_BASE (CSR_BASE + 0x700)
+#define CSR_RDP_CMD_DATA_OFS 0x700
+#define CSR_RDP_CMD_DATA_ADDR (CSR_BASE + 0x700)
+#define CSR_RDP_CMD_DATA_SIZE 1
+#define CSR_RDP_CMD_STATUS_OFS 0x704
+#define CSR_RDP_CMD_STATUS_ADDR (CSR_BASE + 0x704)
+#define CSR_RDP_CMD_STATUS_SIZE 1
+#define CSR_RDP_CMD_STATUS_LEVEL_OFFSET 0
+#define CSR_RDP_CMD_STATUS_LEVEL_SIZE 12
+#define CSR_RDP_CMD_STATUS_FULL_OFFSET 12
+#define CSR_RDP_CMD_STATUS_FULL_SIZE 1
+#define CSR_RDP_CMD_DROPPED_OFS 0x708
+#define CSR_RDP_CMD_DROPPED_ADDR (CSR_BASE + 0x708)
+#define CSR_RDP_CMD_DROPPED_SIZE 1
+#define CSR_RDP_SYNC_COUNT_OFS 0x70c
+#define CSR_RDP_SYNC_COUNT_ADDR (CSR_BASE + 0x70c)
+#define CSR_RDP_SYNC_COUNT_SIZE 1
+#define CSR_RDP_LOAD_COUNT_OFS 0x710
+#define CSR_RDP_LOAD_COUNT_ADDR (CSR_BASE + 0x710)
+#define CSR_RDP_LOAD_COUNT_SIZE 1
+#define CSR_RDP_STATUS_OFS 0x714
+#define CSR_RDP_STATUS_ADDR (CSR_BASE + 0x714)
+#define CSR_RDP_STATUS_SIZE 1
+#define CSR_RDP_STATUS_IDLE_OFFSET 0
+#define CSR_RDP_STATUS_IDLE_SIZE 1
+#define CSR_RDP_STATUS_UNKNOWN_OPS_OFFSET 16
+#define CSR_RDP_STATUS_UNKNOWN_OPS_SIZE 16
 
 /* TIMER0 */
 #define CSR_TIMER0_BASE (CSR_BASE + 0x800)
@@ -378,6 +393,47 @@
 #define CSR_GB_CART_ACCESS_BUSY_OFFSET 31
 #define CSR_GB_CART_ACCESS_BUSY_SIZE 1
 
+/* SNAC */
+#define CSR_SNAC_BASE (CSR_BASE + 0xe00)
+#define CSR_SNAC_ID_OFS 0xe00
+#define CSR_SNAC_ID_ADDR (CSR_BASE + 0xe00)
+#define CSR_SNAC_ID_SIZE 1
+#define CSR_SNAC_CTRL_OFS 0xe04
+#define CSR_SNAC_CTRL_ADDR (CSR_BASE + 0xe04)
+#define CSR_SNAC_CTRL_SIZE 1
+#define CSR_SNAC_CTRL_ON_OFFSET 0
+#define CSR_SNAC_CTRL_ON_SIZE 1
+#define CSR_SNAC_CTRL_SCAN_OFFSET 1
+#define CSR_SNAC_CTRL_SCAN_SIZE 1
+#define CSR_SNAC_CTRL_TFIRST_OFFSET 8
+#define CSR_SNAC_CTRL_TFIRST_SIZE 8
+#define CSR_SNAC_STAT_OFS 0xe08
+#define CSR_SNAC_STAT_ADDR (CSR_BASE + 0xe08)
+#define CSR_SNAC_STAT_SIZE 1
+#define CSR_SNAC_STAT_PRESENT_OFFSET 0
+#define CSR_SNAC_STAT_PRESENT_SIZE 4
+#define CSR_SNAC_STAT_CHANGED_OFFSET 4
+#define CSR_SNAC_STAT_CHANGED_SIZE 4
+#define CSR_SNAC_XFER_OFS 0xe0c
+#define CSR_SNAC_XFER_ADDR (CSR_BASE + 0xe0c)
+#define CSR_SNAC_XFER_SIZE 1
+#define CSR_SNAC_XFER_RXCNT_OFFSET 0
+#define CSR_SNAC_XFER_RXCNT_SIZE 6
+#define CSR_SNAC_XFER_US_OFFSET 16
+#define CSR_SNAC_XFER_US_SIZE 12
+#define CSR_SNAC_XFER_SHORT_OFFSET 29
+#define CSR_SNAC_XFER_SHORT_SIZE 1
+#define CSR_SNAC_XFER_TIMEOUT_OFFSET 30
+#define CSR_SNAC_XFER_TIMEOUT_SIZE 1
+#define CSR_SNAC_XFER_BUSY_OFFSET 31
+#define CSR_SNAC_XFER_BUSY_SIZE 1
+#define CSR_SNAC_PTR_OFS 0xe10
+#define CSR_SNAC_PTR_ADDR (CSR_BASE + 0xe10)
+#define CSR_SNAC_PTR_SIZE 1
+#define CSR_SNAC_DATA_OFS 0xe14
+#define CSR_SNAC_DATA_ADDR (CSR_BASE + 0xe14)
+#define CSR_SNAC_DATA_SIZE 1
+
 #ifndef __ASSEMBLER__
 #include <stdint.h>
 #ifndef CSR_ACCESSORS_DEFINED
@@ -424,6 +480,22 @@ static inline uint32_t apf_bridge_host_state_reset_n_extract(uint32_t r) { retur
 static inline uint32_t apf_bridge_host_state_reset_n_read(void) { return apf_bridge_host_state_reset_n_extract(apf_bridge_host_state_read()); }
 static inline uint32_t apf_bridge_host_state_loaded_extract(uint32_t r) { return (r >> 1) & 0x1u; }
 static inline uint32_t apf_bridge_host_state_loaded_read(void) { return apf_bridge_host_state_loaded_extract(apf_bridge_host_state_read()); }
+static inline uint32_t apf_bridge_savestate_read(void) { return csr_read_simple(CSR_APF_BRIDGE_SAVESTATE_ADDR); }
+static inline void apf_bridge_savestate_write(uint32_t v) { csr_write_simple(v, CSR_APF_BRIDGE_SAVESTATE_ADDR); }
+static inline uint32_t apf_bridge_savestate_supported_extract(uint32_t r) { return (r >> 0) & 0x1u; }
+static inline uint32_t apf_bridge_savestate_supported_read(void) { return apf_bridge_savestate_supported_extract(apf_bridge_savestate_read()); }
+static inline uint32_t apf_bridge_savestate_supported_replace(uint32_t r, uint32_t v) { return (r & ~(0x1u << 0)) | ((v & 0x1u) << 0); }
+static inline void apf_bridge_savestate_supported_write(uint32_t v) { apf_bridge_savestate_write(apf_bridge_savestate_supported_replace(apf_bridge_savestate_read(), v)); }
+static inline uint32_t apf_bridge_savestate_save_extract(uint32_t r) { return (r >> 1) & 0x1u; }
+static inline uint32_t apf_bridge_savestate_save_read(void) { return apf_bridge_savestate_save_extract(apf_bridge_savestate_read()); }
+static inline uint32_t apf_bridge_savestate_save_replace(uint32_t r, uint32_t v) { return (r & ~(0x1u << 1)) | ((v & 0x1u) << 1); }
+static inline void apf_bridge_savestate_save_write(uint32_t v) { apf_bridge_savestate_write(apf_bridge_savestate_save_replace(apf_bridge_savestate_read(), v)); }
+static inline uint32_t apf_bridge_savestate_load_extract(uint32_t r) { return (r >> 2) & 0x1u; }
+static inline uint32_t apf_bridge_savestate_load_read(void) { return apf_bridge_savestate_load_extract(apf_bridge_savestate_read()); }
+static inline uint32_t apf_bridge_savestate_load_replace(uint32_t r, uint32_t v) { return (r & ~(0x1u << 2)) | ((v & 0x1u) << 2); }
+static inline void apf_bridge_savestate_load_write(uint32_t v) { apf_bridge_savestate_write(apf_bridge_savestate_load_replace(apf_bridge_savestate_read(), v)); }
+static inline uint32_t apf_bridge_savestate_done_read(void) { return csr_read_simple(CSR_APF_BRIDGE_SAVESTATE_DONE_ADDR); }
+static inline void apf_bridge_savestate_done_write(uint32_t v) { csr_write_simple(v, CSR_APF_BRIDGE_SAVESTATE_DONE_ADDR); }
 
 /* APF_INPUT */
 static inline uint32_t apf_input_cont1_key_read(void) { return csr_read_simple(CSR_APF_INPUT_CONT1_KEY_ADDR); }
@@ -455,12 +527,14 @@ static inline uint32_t apf_interact_interact2_shift_dpad_extract(uint32_t r) { r
 static inline uint32_t apf_interact_interact2_shift_dpad_read(void) { return apf_interact_interact2_shift_dpad_extract(apf_interact_interact2_read()); }
 static inline uint32_t apf_interact_interact2_dpad_keys_extract(uint32_t r) { return (r >> 15) & 0x1fu; }
 static inline uint32_t apf_interact_interact2_dpad_keys_read(void) { return apf_interact_interact2_dpad_keys_extract(apf_interact_interact2_read()); }
-static inline uint32_t apf_interact_interact2_spare_extract(uint32_t r) { return (r >> 20) & 0x1fu; }
-static inline uint32_t apf_interact_interact2_spare_read(void) { return apf_interact_interact2_spare_extract(apf_interact_interact2_read()); }
+static inline uint32_t apf_interact_interact2_sticks_extract(uint32_t r) { return (r >> 20) & 0x1fu; }
+static inline uint32_t apf_interact_interact2_sticks_read(void) { return apf_interact_interact2_sticks_extract(apf_interact_interact2_read()); }
 static inline uint32_t apf_interact_interact2_act_a_extract(uint32_t r) { return (r >> 28) & 0x1u; }
 static inline uint32_t apf_interact_interact2_act_a_read(void) { return apf_interact_interact2_act_a_extract(apf_interact_interact2_read()); }
 static inline uint32_t apf_interact_interact2_act_b_extract(uint32_t r) { return (r >> 29) & 0x1u; }
 static inline uint32_t apf_interact_interact2_act_b_read(void) { return apf_interact_interact2_act_b_extract(apf_interact_interact2_read()); }
+static inline uint32_t apf_interact_interact3_read(void) { return csr_read_simple(CSR_APF_INTERACT_INTERACT3_ADDR); }
+static inline void apf_interact_interact3_write(uint32_t v) { csr_write_simple(v, CSR_APF_INTERACT_INTERACT3_ADDR); }
 
 /* APF_VIDEO */
 static inline uint32_t apf_video_video_read(void) { return csr_read_simple(CSR_APF_VIDEO_VIDEO_ADDR); }
@@ -499,22 +573,22 @@ static inline uint32_t mailbox_status_game_pending_read(void) { return mailbox_s
 static inline uint32_t mailbox_geom_run_read(void) { return csr_read_simple(CSR_MAILBOX_GEOM_RUN_ADDR); }
 static inline void mailbox_geom_run_write(uint32_t v) { csr_write_simple(v, CSR_MAILBOX_GEOM_RUN_ADDR); }
 
-/* MRDP */
-static inline uint32_t mrdp_cmd_data_read(void) { return csr_read_simple(CSR_MRDP_CMD_DATA_ADDR); }
-static inline void mrdp_cmd_data_write(uint32_t v) { csr_write_simple(v, CSR_MRDP_CMD_DATA_ADDR); }
-static inline uint32_t mrdp_cmd_status_read(void) { return csr_read_simple(CSR_MRDP_CMD_STATUS_ADDR); }
-static inline uint32_t mrdp_cmd_status_level_extract(uint32_t r) { return (r >> 0) & 0xfffu; }
-static inline uint32_t mrdp_cmd_status_level_read(void) { return mrdp_cmd_status_level_extract(mrdp_cmd_status_read()); }
-static inline uint32_t mrdp_cmd_status_full_extract(uint32_t r) { return (r >> 12) & 0x1u; }
-static inline uint32_t mrdp_cmd_status_full_read(void) { return mrdp_cmd_status_full_extract(mrdp_cmd_status_read()); }
-static inline uint32_t mrdp_cmd_dropped_read(void) { return csr_read_simple(CSR_MRDP_CMD_DROPPED_ADDR); }
-static inline uint32_t mrdp_sync_count_read(void) { return csr_read_simple(CSR_MRDP_SYNC_COUNT_ADDR); }
-static inline uint32_t mrdp_load_count_read(void) { return csr_read_simple(CSR_MRDP_LOAD_COUNT_ADDR); }
-static inline uint32_t mrdp_status_read(void) { return csr_read_simple(CSR_MRDP_STATUS_ADDR); }
-static inline uint32_t mrdp_status_idle_extract(uint32_t r) { return (r >> 0) & 0x1u; }
-static inline uint32_t mrdp_status_idle_read(void) { return mrdp_status_idle_extract(mrdp_status_read()); }
-static inline uint32_t mrdp_status_unknown_ops_extract(uint32_t r) { return (r >> 16) & 0xffffu; }
-static inline uint32_t mrdp_status_unknown_ops_read(void) { return mrdp_status_unknown_ops_extract(mrdp_status_read()); }
+/* RDP */
+static inline uint32_t rdp_cmd_data_read(void) { return csr_read_simple(CSR_RDP_CMD_DATA_ADDR); }
+static inline void rdp_cmd_data_write(uint32_t v) { csr_write_simple(v, CSR_RDP_CMD_DATA_ADDR); }
+static inline uint32_t rdp_cmd_status_read(void) { return csr_read_simple(CSR_RDP_CMD_STATUS_ADDR); }
+static inline uint32_t rdp_cmd_status_level_extract(uint32_t r) { return (r >> 0) & 0xfffu; }
+static inline uint32_t rdp_cmd_status_level_read(void) { return rdp_cmd_status_level_extract(rdp_cmd_status_read()); }
+static inline uint32_t rdp_cmd_status_full_extract(uint32_t r) { return (r >> 12) & 0x1u; }
+static inline uint32_t rdp_cmd_status_full_read(void) { return rdp_cmd_status_full_extract(rdp_cmd_status_read()); }
+static inline uint32_t rdp_cmd_dropped_read(void) { return csr_read_simple(CSR_RDP_CMD_DROPPED_ADDR); }
+static inline uint32_t rdp_sync_count_read(void) { return csr_read_simple(CSR_RDP_SYNC_COUNT_ADDR); }
+static inline uint32_t rdp_load_count_read(void) { return csr_read_simple(CSR_RDP_LOAD_COUNT_ADDR); }
+static inline uint32_t rdp_status_read(void) { return csr_read_simple(CSR_RDP_STATUS_ADDR); }
+static inline uint32_t rdp_status_idle_extract(uint32_t r) { return (r >> 0) & 0x1u; }
+static inline uint32_t rdp_status_idle_read(void) { return rdp_status_idle_extract(rdp_status_read()); }
+static inline uint32_t rdp_status_unknown_ops_extract(uint32_t r) { return (r >> 16) & 0xffffu; }
+static inline uint32_t rdp_status_unknown_ops_read(void) { return rdp_status_unknown_ops_extract(rdp_status_read()); }
 
 /* TIMER0 */
 static inline uint32_t timer0_uptime_latch_read(void) { return csr_read_simple(CSR_TIMER0_UPTIME_LATCH_ADDR); }
@@ -641,6 +715,59 @@ static inline uint32_t gb_cart_access_busy_extract(uint32_t r) { return (r >> 31
 static inline uint32_t gb_cart_access_busy_read(void) { return gb_cart_access_busy_extract(gb_cart_access_read()); }
 static inline uint32_t gb_cart_access_busy_replace(uint32_t r, uint32_t v) { return (r & ~(0x1u << 31)) | ((v & 0x1u) << 31); }
 static inline void gb_cart_access_busy_write(uint32_t v) { gb_cart_access_write(gb_cart_access_busy_replace(gb_cart_access_read(), v)); }
+
+/* SNAC */
+static inline uint32_t snac_id_read(void) { return csr_read_simple(CSR_SNAC_ID_ADDR); }
+static inline uint32_t snac_ctrl_read(void) { return csr_read_simple(CSR_SNAC_CTRL_ADDR); }
+static inline void snac_ctrl_write(uint32_t v) { csr_write_simple(v, CSR_SNAC_CTRL_ADDR); }
+static inline uint32_t snac_ctrl_on_extract(uint32_t r) { return (r >> 0) & 0x1u; }
+static inline uint32_t snac_ctrl_on_read(void) { return snac_ctrl_on_extract(snac_ctrl_read()); }
+static inline uint32_t snac_ctrl_on_replace(uint32_t r, uint32_t v) { return (r & ~(0x1u << 0)) | ((v & 0x1u) << 0); }
+static inline void snac_ctrl_on_write(uint32_t v) { snac_ctrl_write(snac_ctrl_on_replace(snac_ctrl_read(), v)); }
+static inline uint32_t snac_ctrl_scan_extract(uint32_t r) { return (r >> 1) & 0x1u; }
+static inline uint32_t snac_ctrl_scan_read(void) { return snac_ctrl_scan_extract(snac_ctrl_read()); }
+static inline uint32_t snac_ctrl_scan_replace(uint32_t r, uint32_t v) { return (r & ~(0x1u << 1)) | ((v & 0x1u) << 1); }
+static inline void snac_ctrl_scan_write(uint32_t v) { snac_ctrl_write(snac_ctrl_scan_replace(snac_ctrl_read(), v)); }
+static inline uint32_t snac_ctrl_tfirst_extract(uint32_t r) { return (r >> 8) & 0xffu; }
+static inline uint32_t snac_ctrl_tfirst_read(void) { return snac_ctrl_tfirst_extract(snac_ctrl_read()); }
+static inline uint32_t snac_ctrl_tfirst_replace(uint32_t r, uint32_t v) { return (r & ~(0xffu << 8)) | ((v & 0xffu) << 8); }
+static inline void snac_ctrl_tfirst_write(uint32_t v) { snac_ctrl_write(snac_ctrl_tfirst_replace(snac_ctrl_read(), v)); }
+static inline uint32_t snac_stat_read(void) { return csr_read_simple(CSR_SNAC_STAT_ADDR); }
+static inline void snac_stat_write(uint32_t v) { csr_write_simple(v, CSR_SNAC_STAT_ADDR); }
+static inline uint32_t snac_stat_present_extract(uint32_t r) { return (r >> 0) & 0xfu; }
+static inline uint32_t snac_stat_present_read(void) { return snac_stat_present_extract(snac_stat_read()); }
+static inline uint32_t snac_stat_present_replace(uint32_t r, uint32_t v) { return (r & ~(0xfu << 0)) | ((v & 0xfu) << 0); }
+static inline void snac_stat_present_write(uint32_t v) { snac_stat_write(snac_stat_present_replace(snac_stat_read(), v)); }
+static inline uint32_t snac_stat_changed_extract(uint32_t r) { return (r >> 4) & 0xfu; }
+static inline uint32_t snac_stat_changed_read(void) { return snac_stat_changed_extract(snac_stat_read()); }
+static inline uint32_t snac_stat_changed_replace(uint32_t r, uint32_t v) { return (r & ~(0xfu << 4)) | ((v & 0xfu) << 4); }
+static inline void snac_stat_changed_write(uint32_t v) { snac_stat_write(snac_stat_changed_replace(snac_stat_read(), v)); }
+static inline uint32_t snac_xfer_read(void) { return csr_read_simple(CSR_SNAC_XFER_ADDR); }
+static inline void snac_xfer_write(uint32_t v) { csr_write_simple(v, CSR_SNAC_XFER_ADDR); }
+static inline uint32_t snac_xfer_rxcnt_extract(uint32_t r) { return (r >> 0) & 0x3fu; }
+static inline uint32_t snac_xfer_rxcnt_read(void) { return snac_xfer_rxcnt_extract(snac_xfer_read()); }
+static inline uint32_t snac_xfer_rxcnt_replace(uint32_t r, uint32_t v) { return (r & ~(0x3fu << 0)) | ((v & 0x3fu) << 0); }
+static inline void snac_xfer_rxcnt_write(uint32_t v) { snac_xfer_write(snac_xfer_rxcnt_replace(snac_xfer_read(), v)); }
+static inline uint32_t snac_xfer_us_extract(uint32_t r) { return (r >> 16) & 0xfffu; }
+static inline uint32_t snac_xfer_us_read(void) { return snac_xfer_us_extract(snac_xfer_read()); }
+static inline uint32_t snac_xfer_us_replace(uint32_t r, uint32_t v) { return (r & ~(0xfffu << 16)) | ((v & 0xfffu) << 16); }
+static inline void snac_xfer_us_write(uint32_t v) { snac_xfer_write(snac_xfer_us_replace(snac_xfer_read(), v)); }
+static inline uint32_t snac_xfer_short_extract(uint32_t r) { return (r >> 29) & 0x1u; }
+static inline uint32_t snac_xfer_short_read(void) { return snac_xfer_short_extract(snac_xfer_read()); }
+static inline uint32_t snac_xfer_short_replace(uint32_t r, uint32_t v) { return (r & ~(0x1u << 29)) | ((v & 0x1u) << 29); }
+static inline void snac_xfer_short_write(uint32_t v) { snac_xfer_write(snac_xfer_short_replace(snac_xfer_read(), v)); }
+static inline uint32_t snac_xfer_timeout_extract(uint32_t r) { return (r >> 30) & 0x1u; }
+static inline uint32_t snac_xfer_timeout_read(void) { return snac_xfer_timeout_extract(snac_xfer_read()); }
+static inline uint32_t snac_xfer_timeout_replace(uint32_t r, uint32_t v) { return (r & ~(0x1u << 30)) | ((v & 0x1u) << 30); }
+static inline void snac_xfer_timeout_write(uint32_t v) { snac_xfer_write(snac_xfer_timeout_replace(snac_xfer_read(), v)); }
+static inline uint32_t snac_xfer_busy_extract(uint32_t r) { return (r >> 31) & 0x1u; }
+static inline uint32_t snac_xfer_busy_read(void) { return snac_xfer_busy_extract(snac_xfer_read()); }
+static inline uint32_t snac_xfer_busy_replace(uint32_t r, uint32_t v) { return (r & ~(0x1u << 31)) | ((v & 0x1u) << 31); }
+static inline void snac_xfer_busy_write(uint32_t v) { snac_xfer_write(snac_xfer_busy_replace(snac_xfer_read(), v)); }
+static inline uint32_t snac_ptr_read(void) { return csr_read_simple(CSR_SNAC_PTR_ADDR); }
+static inline void snac_ptr_write(uint32_t v) { csr_write_simple(v, CSR_SNAC_PTR_ADDR); }
+static inline uint32_t snac_data_read(void) { return csr_read_simple(CSR_SNAC_DATA_ADDR); }
+static inline void snac_data_write(uint32_t v) { csr_write_simple(v, CSR_SNAC_DATA_ADDR); }
 #endif /* __ASSEMBLER__ */
 
 #endif

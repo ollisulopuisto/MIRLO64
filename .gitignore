@@ -11,6 +11,7 @@
 **/build/
 
 # Game files, bitstreams
+/Example roms/
 *.rbf
 *.rbf_r
 *.rev
@@ -44,6 +45,7 @@ vip
 .qsys_edit
 *_netlist
 *.bak
+*.backup
 *.bsf
 *.cmp
 *.done
@@ -90,8 +92,21 @@ sim/rdp/obj_rdp*
 sim/ai/obj_ai*
 sim/rsp/obj_dma*
 sim/vi_filter/obj_vi.log
+sim/vi_filter/obj_origin.log
 
 # Fits (tools/area2/fit.sh) and the nightly build (tools/nightly.sh)
 /s_*/
 /projects_a2_*
 /nightly/
+/dist/
+/winfit_out*/
+/sweep.log
+n64rt.sys
+
+# sim/rdp_oracle: its builds, logs and streams (B=build/linux too), and the oracle setup.sh fetches into build/oracle/
+/sim/rdp_oracle/build/
+/build/oracle/
+
+# game ROMs for the local boot sweep: never committed
+/roms/
+*.zip
