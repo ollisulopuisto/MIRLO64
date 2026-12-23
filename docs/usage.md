@@ -18,7 +18,6 @@ The core's own menu on the Pocket.
 | Stick dead zone | 0 %, **10 %**, 20 % ... 70 % | How far a stick has to move before the game notices it |
 | Start macro | **None**, C-Down + C-Up, C-Left + C-Right, C-Down + C-Left, C-Down + C-Right, C-Up + C-Left, C-Up + C-Right | Pressing those two buttons together is Start |
 | R as modifier | **None**, Face C buttons, Joystick half press | While R is held, the face buttons become the C buttons, or the D-pad moves the joystick half way |
-| Analogizer controllers | **Dock: P1P2P3P4**, SNAC: P1P2P3P4, Dock: P1, SNAC: P2P3P4, SNAC: P1, Dock: P2P3P4, SNAC: P1P2, Dock: P3P4, SNAC: P1P2P3, Dock: P4 | Which players use real Nintendo 64 controllers on an Analogizer, and which use the Dock |
 | Restart Game | (an action) | Starts the game over, as a console switched off and on. It is the last entry |
 
 ## Transfer Paks

@@ -1,5 +1,7 @@
 # Analogizer support
 
+**This fork's build leaves it out** (`MIRLO_NO_ANALOGIZER` in `projects/mirlo.qsf`): with it and Screen Size the design does not fit.
+
 The Analogizer is an add-on that plugs into the Pocket's cartridge slot and
 turns the core's video into analog signals (RGBS, RGsB, YPbPr, Y/C, RGBHV).
 The slot is also where a Game Boy cartridge goes (the Transfer Pak setting

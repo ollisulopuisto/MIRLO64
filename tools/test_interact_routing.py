@@ -21,6 +21,11 @@ class InteractRoutingTest(unittest.TestCase):
                 to_soc = eval(passes, {'__builtins__': {}}, {'interact_addr': word})
                 self.assertEqual(to_soc, word != SCREEN_SIZE)
 
+    def test_no_menu_entry_for_hardware_left_out(self):
+        self.assertIn('"MIRLO_NO_ANALOGIZER=1"', (ROOT / 'projects/mirlo.qsf').read_text())
+        for menu in ('pkg/pocket/Cores/tortuga.Mirlo64/interact.json', 'tools/gen_interact.py'):
+            self.assertNotIn('Analogizer', (ROOT / menu).read_text())
+
 
 if __name__ == '__main__':
     unittest.main()

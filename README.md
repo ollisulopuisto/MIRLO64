@@ -19,7 +19,7 @@ It currently supports over 99% of the game library, and it aims to provide cycle
 * Save states (Sleep/Wake, Memories) are supported.
 * Game Shark support.
 * Up to 4 players with the Dock.
-* Up to 4 players with original Nintendo 64 controllers with the Analogizer.
+* (Fork) No Analogizer: its hardware is left out to make room (`MIRLO_NO_ANALOGIZER` in `projects/mirlo.qsf`).
 * All save types are supported.
 * All regions (PAL, NTSC) are supported.
 * Full game size (64 MiB) support.
