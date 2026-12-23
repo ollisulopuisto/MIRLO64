@@ -29,6 +29,10 @@ def name(w):
 def read(path):
     by = defaultdict(lambda: [0, 0, 0, 0])            # instructions, cycles, stall a, stall b
     wait = [0, 0]
+    # Cache the counter buckets for recurring instruction words, not just
+    # the labels. Bound the per-log cache even for streams of unique words.
+    words = {}
+    max_cached_words = 4096
     for line in open(path):
         f = line.split()
         if not f:
@@ -37,7 +41,11 @@ def read(path):
         if len(f) == 5 and f[3] == "1":                # executed while a DMA runs
             wait[0] += 1; wait[1] += c
             continue
-        e = by[name(w)]
+        e = words.get(w)
+        if e is None:
+            e = by[name(w)]
+            if len(words) < max_cached_words:
+                words[w] = e
         e[0] += 1; e[1] += c
         if len(f) == 5:
             e[2] += int(f[1]); e[3] += int(f[2])

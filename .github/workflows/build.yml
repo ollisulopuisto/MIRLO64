@@ -38,6 +38,11 @@ jobs:
         run: python3 lang/n64rt/test/pad_test.py | tee pad_test.log
       - name: ctrl_test
         run: python3 lang/n64rt/test/ctrl_test.py | tee -a pad_test.log
+      - name: Tests of the build and report tools
+        run: |
+          for d in tools tools/area2 sim/rsp sim/geom_full/tools; do
+            (cd "$d" && python3 -m unittest -v $(ls test_*.py | sed 's/\.py$//'))
+          done
       - name: dbg_test (the debug graph)
         run: python3 lang/n64rt/test/dbg_test.py | tee -a pad_test.log
       - name: interact_test (mirlo_regs under Icarus)
@@ -204,11 +209,13 @@ jobs:
             python3 tools/package_bitstream.py mirlo.rbf mirlo.rev
           fi
           cp runtime/n64rt.sys .
-          python3 tools/make_release.py mirlo.rev n64rt.sys tortuga.Mirlo64_0.6.1-patched.2.zip
-          cp mirlo.rev n64rt.sys tortuga.Mirlo64_0.6.1-patched.2.zip release/
+          version=$(python3 -c "import json; print(json.load(open('pkg/pocket/Cores/tortuga.Mirlo64/core.json'))['core']['metadata']['version'])")
+          zip="tortuga.Mirlo64_${version}-fork.${GITHUB_RUN_NUMBER}.zip"
+          python3 tools/make_release.py mirlo.rev n64rt.sys "$zip"
+          cp mirlo.rev n64rt.sys "$zip" release/
           cp runtime/pkg/pocket/Cores/tortuga.Mirlo64/interact.json release/interact.json
           cp runtime/pad_test.log release/
-          unzip -l tortuga.Mirlo64_0.6.1-patched.2.zip
+          unzip -l "$zip"
           ls -l release
       - uses: actions/upload-artifact@v4
         with:

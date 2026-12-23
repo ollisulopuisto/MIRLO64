@@ -8,8 +8,9 @@ raw = open('rtl_%s.bin' % g, 'rb').read()
 rtl = list(struct.unpack('<%dI' % (len(raw) // 4), raw))
 first = next((i for i, (a, b) in enumerate(zip(host, rtl)) if a != b), None)
 hf, rf = open('hostfb_%s.bin' % g, 'rb').read(), open('rtlfb_%s.bin' % g, 'rb').read()
-px = sum(1 for i in range(0, min(len(hf), len(rf)), 2) if hf[i:i+2] != rf[i:i+2])
-bg = hf.count(hf[:2]) if hf else 0
+# A passing comparison only needs a byte equality check; keep the exact
+# per-pixel diagnostic for differing frames.
+px = 0 if hf == rf else sum(1 for i in range(0, min(len(hf), len(rf)), 2) if hf[i:i+2] != rf[i:i+2])
 print("%s: host %d words, rtl %d words, first diff %s, %d fb pixels differ" %
       (g, len(host), len(rtl), first, px))
 if first is not None:
