@@ -16,8 +16,8 @@ on:
 
 env:
   QUARTUS_CACHE_KEY: quartus-lite-25.1std.0.1129-cyclonev-v2
-  # Seeds to try, one runner each. v0.1's README says 12, 27, 5 closed timing for the
-  # unpatched design; docs/mips.md lists 20, 3, 41 as closing in earlier fits (34 and 9 fail).
+  # Seeds to try, one runner each. 23, 15 and 11 closed on 2026-12-23 (+0.040, +0.038 and +0.008 ns);
+  # the others came closest.
   # The upstream merge changes RTL, so closure per seed may differ: more seeds are tried.
 
 jobs:
@@ -97,7 +97,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        seed: ${{ fromJSON(inputs.seeds || '[12, 27, 5, 20, 3, 41, 1, 7, 2, 4, 6, 8, 9, 10, 11, 13]') }}
+        seed: ${{ fromJSON(inputs.seeds || '[23, 15, 11, 8, 16, 2, 27, 10, 13, 1, 12, 7]') }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -165,11 +165,12 @@ jobs:
     name: Package release zip
     needs: [software, fit]
     # fit is skipped when reusing a run (reuse_run set): then release still runs and packages
-    # the reused bitstream. When not reusing, fit ran (it never fails: a seed that doesn't
-    # close just reports closed=false) and release picks the best closing seed. always() lets
+    # the reused bitstream. When not reusing, fit ran and release picks the best closing seed. A
+    # seed that doesn't close reports closed=false; one that doesn't fit fails its job, and must
+    # not keep the others' result from being packaged (no closing seed: release fails). always() lets
     # release run even when fit was skipped on the reuse path; needs.software.result and the
     # reuse_run / needs.fit.result checks below keep it from running when it shouldn't.
-    if: ${{ always() && !cancelled() && needs.software.result == 'success' && (inputs.reuse_run != '' || needs.fit.result == 'success') }}
+    if: ${{ always() && !cancelled() && needs.software.result == 'success' && (inputs.reuse_run != '' || needs.fit.result == 'success' || needs.fit.result == 'failure') }}
     runs-on: ubuntu-22.04
     steps:
       - uses: actions/checkout@v4
