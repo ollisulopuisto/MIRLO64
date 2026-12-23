@@ -96,6 +96,9 @@ jobs:
           SH
           nohup bash "$RUNNER_TEMP/bg.sh" > /dev/null 2>&1 &
 
+      - name: Screen Size presets
+        run: sim/pocket_frame/build.sh
+
       - name: Pocket bridge queued reads
         run: sh sim/apf/queued_reads_test.sh
 
