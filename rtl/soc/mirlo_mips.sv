@@ -509,9 +509,15 @@ mirlo_regs regs (.clk, .rst,
     .gbc_on, .gbc_trust, .gbc_start, .gbc_we, .gbc_addr, .gbc_wdata, .gbc_busy, .gbc_rdata);
 
 // ---------------------------------------------------------------- the SNAC port as the console's PIF
+`ifdef MIRLO_NO_ANALOGIZER
+// (fork) the block's ID reads 0, so the runtime takes it for absent (n64rt_snac_hw)
+assign sn_q = 32'd0;
+assign {sn_en, sn_p30_dir, sn_p30_oe, sn_p31_dir, sn_p31_oe, sn_b0_dir, sn_b0_oe, sn_b0_o} = '0;
+`else
 an_snac_pif #(.CLK_HZ(62_500_000)) snac (.clk, .rst, .sel_wr(sn_wr), .sel_rd(sn_rd), .a(sn_a), .wd(sn_wd), .rd(sn_q), .own(an_own),
     .en(sn_en), .p30_dir(sn_p30_dir), .p30_oe(sn_p30_oe), .p31_dir(sn_p31_dir), .p31_oe(sn_p31_oe), .b0_dir(sn_b0_dir), .b0_oe(sn_b0_oe),
     .b0_o(sn_b0_o), .dq_in(sn_dq));
+`endif
 
 // ---------------------------------------------------------------- the Game Boy cartridge slot
 gb_cart gbcart (.clk, .rst, .on(gbc_on), .trust(gbc_trust), .start(gbc_start), .we(gbc_we), .addr(gbc_addr),

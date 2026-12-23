@@ -251,7 +251,12 @@ module core_top (
   // pin 31 (port 2), bank 0's bits 4 (port 3) and 7 (port 4) -- are each pulled low (driven 0) or let go (an input; the 1 kOhm pull-ups on the
   // harness raise them). Nothing is ever driven high but the other bits of bank 0 during a low pulse of one of its lines (bank 0 has one
   // direction for all its bits): docs/analogizer.md, "The SNAC port as the console's PIF".
-  wire        an_own;
+  wire        an_own_soc;
+`ifdef MIRLO_NO_ANALOGIZER
+  wire        an_own = 1'b0;            // (fork) no adapter in this build: the port is the Game Boy cartridge's
+`else
+  wire        an_own = an_own_soc;
+`endif
   wire [2:0]  an_mode;
   wire [7:0]  an_bank3, an_bank2;
   wire [4:0]  an_bank1_b;
@@ -1084,7 +1089,7 @@ module core_top (
       .vga_de(de),
       .vga_skip(skip),
       .vga_woven(an_vid_woven_s),
-      .an_mode(an_mode), .an_own(an_own),
+      .an_mode(an_mode), .an_own(an_own_soc),
 
       .use_jtag(use_jtag_s),
 
@@ -1208,6 +1213,9 @@ module core_top (
       .video_vs(video_vs), .video_skip(video_skip)
   );
 
+`ifdef MIRLO_NO_ANALOGIZER
+  assign {an_bank3, an_bank2, an_bank1_b} = '0;
+`else
   // The Analogizer uses the full scan-out, independently of the Pocket's Screen Size crop.
   reg [23:0] an_rgb_delay = 0;
   reg an_de_delay = 0, an_hs_delay = 0, an_vs_delay = 0, an_skip_delay = 0;
@@ -1224,6 +1232,7 @@ module core_top (
       .rgb(an_rgb_delay), .hs(an_hs_delay), .vs(an_vs_delay), .de(an_de_delay), .skip(an_skip_delay),
       .bank3(an_bank3), .bank2(an_bank2), .bank1_b(an_bank1_b)
   );
+`endif
 
   ////////////////////////////////////////////////////////////////////////////////////////
   // Sound
