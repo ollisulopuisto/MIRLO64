@@ -184,3 +184,11 @@ synthetic mixed verbose trace took 683.7 to 316.8 ms median with identical
 stdout, and a deliberately all-distinct state stream took 182.7 to 189.6 ms.
 Measurements are on Linux x86-64, Python 3.10.12, ten paired processes. This
 speeds up the statistics command, not the simulator or Pocket core.
+
+## 2026-12-24 - Skip scalar redecoding in ROM microcode scans
+
+The RSP scanner still classifies all words to find plausible runs, but only
+COP2, LWC2 and SWC2 can yield vector positions in those runs. Check the primary
+opcode before decoding a second time. Three synthetic ~3 MiB ROMs ran 20–33%
+faster (ten alternating CLI pairs each, CPython 3.10.12 on Linux x86-64) with
+identical reports and exit codes. This speeds up the scanner, not emulation.

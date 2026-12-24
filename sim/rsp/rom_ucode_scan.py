@@ -205,7 +205,9 @@ def regions(d):
         # instructions are the RSP's too): keep the stretches around the vector
         # instructions, 64 words to each side, joined when under 512 words apart
         run = words[i:last_ok + 1]
-        vi = [k for k, w in enumerate(run) if classify(w)[3]]
+        # Only COP2 and vector loads/stores can supply these positions. Keep
+        # classify's exact vector flag for those opcodes, including reserved ones.
+        vi = [k for k, w in enumerate(run) if w >> 26 in (0x12, 0x32, 0x3A) and classify(w)[3]]
         k = 0
         while k < len(vi):
             m = k
