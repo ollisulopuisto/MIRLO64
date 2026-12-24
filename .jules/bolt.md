@@ -174,3 +174,13 @@ words. Parsing and aggregation still run for every executed instruction.
 On a 262,144-line synthetic trace, one report fell from 234 to 96 ms median
 with identical stdout. A deliberately all-unique trace was about 5% slower.
 This speeds up the report command, not RSP execution or release builds.
+
+## 2026-12-24 - Batch recurring draw states in RDP statistics
+
+Count primitives by opcode, other modes, combiner and selected tile format
+before formatting report keys. Flush after 4,096 distinct states so the new
+working counter stays bounded, even across long inputs. A 264,005-line
+synthetic mixed verbose trace took 683.7 to 316.8 ms median with identical
+stdout, and a deliberately all-distinct state stream took 182.7 to 189.6 ms.
+Measurements are on Linux x86-64, Python 3.10.12, ten paired processes. This
+speeds up the statistics command, not the simulator or Pocket core.
