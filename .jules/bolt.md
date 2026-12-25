@@ -201,3 +201,11 @@ use the original hex parser and classifier. Three synthetic 240,000-row input
 sets ran 17–36% faster, with identical reports over 12 alternating CLI pairs
 per set (CPython 3.10.12, Linux x86-64). This speeds up the timing report, not
 the simulation or the RDP.
+
+## 2026-12-25 - Stream timestamp triples in the RDP flow report
+
+Walk arrivals, command starts and command stops together instead of indexing
+three list entries per word. The last command still stops at the end of the
+RDP run. On synthetic 120,000-word logs, 1, 4 and 12 scenarios took 11%, 25%
+and 35% less CLI time in ten alternating pairs each (CPython 3.10.12 on Linux
+x86-64). Reports matched. This speeds up the scenario report, not simulation.

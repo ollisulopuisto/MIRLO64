@@ -11,19 +11,24 @@ prints the end, the RDP's idle time and its backlog when the RSP ends, for the
 logs as they are and for each pair of scales (0.8 0.7: an RSP that takes 80 %
 of the time, an RDP that takes 70 %)."""
 import sys
+from itertools import chain, islice
 
 MHZ = 62.832
 
 
 def run(arr, take, total, a, b):
+    """Simulate the shared prefix of the arrival and take logs, as aligned by main."""
     t = 0.0
     idle = 0.0
-    for w in range(len(take)):
-        ready = arr[w] * a
+    # The final word draws until the end of the RDP run. Advance one
+    # iterator by a word rather than looking up both timestamps by index.
+    next_take = chain(islice(take, 1, None), (total,))
+    for arrival, start, stop in zip(arr, take, next_take):
+        ready = arrival * a
         if ready > t:
             idle += ready - t
             t = ready
-        t += ((take[w + 1] if w + 1 < len(take) else total) - take[w]) * b
+        t += (stop - start) * b
     return t, idle
 
 
