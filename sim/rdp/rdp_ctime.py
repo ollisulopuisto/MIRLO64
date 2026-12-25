@@ -28,11 +28,18 @@ def kind(op):
 
 def main():
     agg = collections.defaultdict(lambda: [0, 0, 0, 0, 0])
+    # The benches repeat the same hex opcodes across frames. Keep this bounded
+    # in case a hand-written log uses many different spellings.
+    buckets = {}
     for fn in sys.argv[1:]:
         for line in open(fn):
             _, op, rtl, pipe, mem = line.strip().split(",")
             rtl, pipe, mem = int(rtl), int(pipe), int(mem)
-            a = agg[kind(int(op, 16))]
+            a = buckets.get(op)
+            if a is None:
+                a = agg[kind(int(op, 16))]
+                if len(op) == 2 and len(buckets) < 256:
+                    buckets[op] = a
             a[0] += 1; a[1] += rtl; a[2] += mem; a[3] += pipe; a[4] += rtl > mem * 1.05
     print("%-10s %8s %12s %12s %12s %6s  %s" % ("class", "commands", "RTL", "console", "console pipe", "ratio", "RTL > 1.05 x console"))
     tot = [0, 0, 0]
