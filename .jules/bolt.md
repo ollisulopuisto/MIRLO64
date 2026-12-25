@@ -192,3 +192,12 @@ COP2, LWC2 and SWC2 can yield vector positions in those runs. Check the primary
 opcode before decoding a second time. Three synthetic ~3 MiB ROMs ran 20–33%
 faster (ten alternating CLI pairs each, CPython 3.10.12 on Linux x86-64) with
 identical reports and exit codes. This speeds up the scanner, not emulation.
+
+## 2026-12-25 - Reuse RDP timing buckets across rows and files
+
+The timing report caches the counter list for a repeated two-character opcode
+in one report. The cache holds at most 256 entries, and other spellings still
+use the original hex parser and classifier. Three synthetic 240,000-row input
+sets ran 17–36% faster, with identical reports over 12 alternating CLI pairs
+per set (CPython 3.10.12, Linux x86-64). This speeds up the timing report, not
+the simulation or the RDP.
