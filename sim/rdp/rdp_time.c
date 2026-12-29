@@ -107,42 +107,58 @@ static int written(const rdp_time_t *t, uint32_t g) { g &= (1u << 20) - 1; retur
 static uint64_t prim(const rdp_time_t *t, const rdp_t *r, unsigned qwords, int with_mem)
 {
     unsigned cyc = (r->other_h >> RDP_H_CYCLE_SHIFT) & 3, csz = r->cimg_size;
-    unsigned bpp = csz == 3 ? 4 : csz == 1 ? 1 : 2;
+    unsigned bpp_shift = csz == 3 ? 2u : csz == 1 ? 0u : 1u;
+    unsigned bpp = 1u << bpp_shift;
     int rd_c = (r->other_l & RDP_L_IM_RD) && cyc < 2;
     int rd_z = (r->other_l & RDP_L_Z_CMP) && cyc < 2 && csz != 1;
+    int same_bank = ((r->cimg ^ r->zimg) >> 20) == 0;
+    /* All span pipeline/memory terms are exact multiples of 1/1024 clock, avoiding doubles in the group loop. */
+    uint64_t rd_pipe_ext = rd_z ? (uint64_t)READ_EXTRA << 10 : 0;
+    uint64_t rd_mem_ext = (rd_c || rd_z) ? (uint64_t)READ_EXTRA << 10 : 0;
     uint64_t total = PRIM_BASE + qwords;
     for (unsigned s = 0; s < t->n_sp; s++) {
         const rdp_time_span_t *sp = &t->sp[s];
-        uint32_t ca = r->cimg + ((uint32_t)sp->y * r->cimg_width + (uint32_t)sp->x0) * bpp;
         if (cyc == 3) {                                        /* fill: 64-bit words, whole words of the row's bytes */
-            uint32_t b0 = ca, b1 = ca + (uint32_t)(sp->x1 - sp->x0 + 1) * bpp;
+            uint32_t b0 = r->cimg + ((uint32_t)sp->y * r->cimg_width + (uint32_t)sp->x0) * bpp;
+            uint32_t b1 = b0 + (uint32_t)(sp->x1 - sp->x0 + 1) * bpp;
             total += (with_mem ? FILL_ROW : ROW_FREE_1C) + ((b1 + 7) >> 3) - (b0 >> 3);
             continue;
         }
-        uint32_t za = r->zimg + ((uint32_t)sp->y * r->cimg_width + (uint32_t)sp->x0) * 2;
-        int x = sp->x0, any_tr = 0;
-        double acc = 0, pix = 0;
-        while (x <= sp->x1) {
-            uint32_t g = ca >> 4;                              /* the group: pixels to the next 16-byte boundary of the colour image */
-            int n = 0; uint32_t zg0 = za >> 4, zg1 = zg0;
-            while (x <= sp->x1 && (ca >> 4) == g) { zg1 = za >> 4; n++; x++; ca += bpp; za += 2; }
-            double p = cyc == 0 ? n : cyc == 1 ? 2.0 * n : (double)n * bpp / 8.0;
-            pix += p;
-            if (with_mem) {
-                unsigned tr = (rd_c ? 1 : 0) + (rd_z ? 1 : 0) + (written(t, g) ? 1 : 0);
-                int wz = 0; for (uint32_t q = zg0; q <= zg1; q++) if (written(t, q) && q != g) wz = 1;
-                tr += wz;
-                int zt = rd_z || wz, ctr = rd_c || written(t, g);
-                double m = (double)XFER * tr + ((((r->cimg ^ r->zimg) >> 20) == 0 && zt && ctr) ? SAMEBANK_EXTRA : 0.0);
-                double q = p * 129.0 / 128.0;
-                /* (the pipeline's clocks wait the 3 only when it compares depth: an IM_RD-only 2-cycle span is its 16 clocks a group) */
-                double qq = q + (rd_z ? READ_EXTRA : 0.0), mm = m + ((rd_c || rd_z) ? READ_EXTRA : 0.0);
-                acc += qq > mm ? qq : mm;
-                any_tr |= tr != 0;
-            }
+        /* Without memory transfers, the span accumulates at a constant rate per pixel with no group walk. */
+        if (!with_mem) {
+            uint64_t span_n = sp->x1 >= sp->x0 ? (uint64_t)((int64_t)sp->x1 - (int64_t)sp->x0) + 1u : 0u;
+            uint64_t pix = cyc == 0 ? span_n : cyc == 1 ? span_n << 1 : ((span_n << bpp_shift) + 4u) >> 3;
+            total += (cyc == 1 ? ROW_FREE_2C : ROW_FREE_1C) + pix;
+            continue;
         }
-        if (with_mem && any_tr) total += ROW_MEM + (uint64_t)(acc + 0.5);
-        else total += (cyc == 1 ? ROW_FREE_2C : ROW_FREE_1C) + (uint64_t)(pix + 0.5);
+        uint32_t row_off = (uint32_t)sp->y * r->cimg_width + (uint32_t)sp->x0;
+        uint32_t ca = r->cimg + (row_off << bpp_shift);
+        uint32_t za = r->zimg + (row_off << 1);
+        int x = sp->x0, any_tr = 0;
+        uint64_t acc = 0, pix = 0;
+        while (x <= sp->x1) {
+            /* Jump directly to the next 16-byte colour group boundary instead of stepping pixel by pixel. */
+            uint32_t g = ca >> 4;
+            int rem = (int)(((16u - (ca & 15u)) + bpp - 1u) >> bpp_shift);
+            int left = sp->x1 - x + 1;
+            int n = rem < left ? rem : left;
+            uint32_t zg0 = za >> 4, zg1 = (za + (uint32_t)(n - 1) * 2u) >> 4;
+            x += n; ca += (uint32_t)n << bpp_shift; za += (uint32_t)n * 2u;
+            uint64_t p = cyc == 0 ? (uint64_t)n << 10 : cyc == 1 ? (uint64_t)n << 11 : ((uint64_t)n << bpp_shift) << 7;
+            pix += p;
+            int wc = written(t, g);
+            unsigned tr = (unsigned)(rd_c + rd_z + wc);
+            int wz = 0;
+            for (uint32_t q = zg0; q <= zg1; q++) if (q != g && written(t, q)) { wz = 1; break; }
+            tr += (unsigned)wz;
+            uint64_t m = ((uint64_t)XFER * tr + ((same_bank && (rd_z || wz) && (rd_c || wc)) ? SAMEBANK_EXTRA : 0u)) << 10;
+            uint64_t qq = p + (p >> 7) + rd_pipe_ext;
+            uint64_t mm = m + rd_mem_ext;
+            acc += qq > mm ? qq : mm;
+            any_tr |= tr != 0;
+        }
+        if (any_tr) total += ROW_MEM + ((acc + 512u) >> 10);
+        else total += (cyc == 1 ? ROW_FREE_2C : ROW_FREE_1C) + ((pix + 512u) >> 10);
     }
     return total;
 }
