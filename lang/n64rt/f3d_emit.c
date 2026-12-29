@@ -601,9 +601,12 @@ static int cc_fold(uint32_t x, uint32_t k[4], int *shade, int alpha_group)
     else if (!alpha_group && x == CCMUX_PRIM_ALPHA) { src = s_prim_rgba; use_a = 1; }
     else if (!alpha_group && x == CCMUX_ENV_ALPHA)  { src = s_env_rgba;  use_a = 1; }
     else { if (x == CCMUX_SHADE) *shade = 1; return 0; }
-    if (alpha_group) { k[3] = k[3] * cc_ch(src, 0) / 255u; return 1; }
-    for (int c = 0; c < 3; c++)
-        k[c] = k[c] * (use_a ? cc_ch(src, 0) : cc_ch(src, 24 - 8 * c)) / 255u;
+    /* Exact floor(x / 255) for all 0 <= x <= 65025 (255*255); avoids software divide on geom core. */
+    if (alpha_group) { uint32_t x = k[3] * cc_ch(src, 0); k[3] = (x + 1u + (x >> 8)) >> 8; return 1; }
+    for (int c = 0; c < 3; c++) {
+        uint32_t x = k[c] * (use_a ? cc_ch(src, 0) : cc_ch(src, 24 - 8 * c));
+        k[c] = (x + 1u + (x >> 8)) >> 8;
+    }
     return 1;
 }
 F3D_COLD static uint64_t combine_to_ccolor(uint32_t w0, uint32_t w1)
