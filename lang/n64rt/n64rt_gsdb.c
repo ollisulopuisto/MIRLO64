@@ -237,28 +237,40 @@ void gs_file_parse(const gs_game_t *g, const char *txt, uint32_t len, gs_state_t
         }
     }
     /* 2. the lines that are all of a cheat's codes, wherever they are, are that cheat on */
-    for (unsigned j = 0; j < g->ncheats; j++) {
+    /* Collect remaining unused code lines so pass 2 avoids rescanning comments and blanks. */
+    uint16_t unused[256];
+    unsigned n_unused = 0, use_unused = 1;
+    for (unsigned q = 0; q < nl; q++) {
+        if (s_type[q] != L_CODE || s_used[q]) continue;
+        if (n_unused < 256u) unused[n_unused++] = (uint16_t)q;
+        else { use_unused = 0; break; }
+    }
+    for (unsigned j = 0; j < g->ncheats && (!use_unused || n_unused); j++) {
         const gs_cheat_t *c = &g->cheat[j];
         int16_t pick[256];
         unsigned opt = 0;
         int ok = c->ncodes > 0;
         if (st->sel[j]) continue;
+        const uint8_t *cp = c->codes;
+        const unsigned scan_n = use_unused ? n_unused : nl;
         for (unsigned k = 0; k < c->ncodes && ok; k++) {
-            const uint8_t *cp = code_at(c, k);
             const uint32_t w = be32(cp + 1);
             int found = -1;
-            for (unsigned q = 0; q < nl && found < 0; q++) {
+            for (unsigned si = 0; si < scan_n && found < 0; si++) {
+                const unsigned q = use_unused ? unused[si] : si;
                 if (s_type[q] != L_CODE || s_used[q] || s_word[q] != w) continue;
                 int taken = 0;
                 for (unsigned m = 0; m < k; m++) if (pick[m] == (int16_t)q) taken = 1;
                 if (taken) continue;
                 if (cp[0] == 0) { if (s_val[q] == be16(cp + 5)) found = (int)q; }
                 else {
-                    const unsigned no = gs_cheat_nopts(c);
+                    const unsigned no = cp[7];
                     for (unsigned o = 0; o < no; o++) { uint16_t v; (void)gs_cheat_opt(c, o, 0, 0, &v); if (v == s_val[q]) { found = (int)q; opt = o; break; } }
                 }
             }
             if (found < 0) ok = 0; else pick[k] = (int16_t)found;
+            if (cp[0] == 1) { unsigned no = cp[7]; cp += 8; while (no--) cp += 3u + cp[2]; }
+            else cp += 7;
         }
         if (ok) {
             st->sel[j] = (uint8_t)(c->optcode < 0 ? 1u : 1u + opt);
