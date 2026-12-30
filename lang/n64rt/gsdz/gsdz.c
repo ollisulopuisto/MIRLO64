@@ -49,6 +49,15 @@ uint32_t gsdz_adler32(const uint8_t *p, uint32_t n)
     while (n) {
         uint32_t k = n < 5552u ? n : 5552u;                     /* the most bytes before the sums can overflow 32 bits */
         n -= k;
+        /* Unroll 16 bytes at a time to cut loop/branch overhead in the GameShark checksum scan. */
+        while (k >= 16u) {
+            a += p[0]; b += a; a += p[1]; b += a; a += p[2]; b += a; a += p[3]; b += a;
+            a += p[4]; b += a; a += p[5]; b += a; a += p[6]; b += a; a += p[7]; b += a;
+            a += p[8]; b += a; a += p[9]; b += a; a += p[10]; b += a; a += p[11]; b += a;
+            a += p[12]; b += a; a += p[13]; b += a; a += p[14]; b += a; a += p[15]; b += a;
+            p += 16;
+            k -= 16u;
+        }
         while (k--) { a += *p++; b += a; }
         a %= 65521u; b %= 65521u;
     }
