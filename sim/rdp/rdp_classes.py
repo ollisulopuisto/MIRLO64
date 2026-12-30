@@ -35,27 +35,40 @@ def cls(op, oh, ol):
 
 def main():
     t = collections.defaultdict(lambda: [0, 0, 0])
+    # Cache class name by raw (op, other_h, other_l) strings to skip repeated
+    # hex parses and classification; keep rows pending so truncated tasks never
+    # insert zero-count entries into t.
+    cache = {}
     tot = 0
     for fn in sys.argv[1:]:
         rows = []
-        for line in open(fn):
-            p = line.split()
-            if not p or p[0] == "T":
-                continue
-            if p[0] == "E":
-                end = int(p[1])
-                tot += end
-                for i, r in enumerate(rows):
-                    nxt = rows[i + 1][2] if i + 1 < len(rows) else end
-                    c = cls(r[0], r[4], r[5])
-                    px = r[6] - (rows[i - 1][6] if i else 0)
-                    v = t[c]
-                    v[0] += 1
-                    v[1] += nxt - r[2]
-                    v[2] += px
-                rows = []
-                continue
-            rows.append((int(p[0], 16), int(p[1]), int(p[2]), int(p[3]), int(p[4], 16), int(p[5], 16), int(p[8])))
+        append = rows.append
+        with open(fn) as f:
+            for line in f:
+                p = line.split()
+                if not p or p[0] == "T":
+                    continue
+                if p[0] == "E":
+                    end = int(p[1])
+                    tot += end
+                    prev_px = 0
+                    n = len(rows)
+                    for i, (c, start, cur_px) in enumerate(rows):
+                        nxt = rows[i + 1][1] if i + 1 < n else end
+                        v = t[c]
+                        v[0] += 1
+                        v[1] += nxt - start
+                        v[2] += cur_px - prev_px
+                        prev_px = cur_px
+                    rows.clear()
+                    continue
+                key = (p[0], p[4], p[5])
+                c = cache.get(key)
+                if c is None:
+                    c = cls(int(p[0], 16), int(p[4], 16), int(p[5], 16))
+                    if len(cache) < 4096:
+                        cache[key] = c
+                append((c, int(p[2]), int(p[8])))
     print("total cycles %d" % tot)
     print("%-26s %8s %12s %6s %10s %8s" % ("class", "n", "cycles", "%", "pixels", "c/px"))
     for c, v in sorted(t.items(), key=lambda x: -x[1][1]):
