@@ -202,10 +202,25 @@ void gs_file_parse(const gs_game_t *g, const char *txt, uint32_t len, gs_state_t
     for (unsigned i = 0; i < nl; i++) { if (s_type[i] == L_COMMENT) owner = (int)i; s_owner[i] = (int16_t)owner; }
 
     /* 1. a comment that is a cheat's name (and an option's label) makes the lines under it that cheat on */
+    /* 64-byte Bloom filter on each cheat name's first two bytes rejects non-matching comments in O(1). */
+    uint32_t b2[16];
+    for (unsigned i = 0; i < 16u; i++) b2[i] = 0;
+    int use_b2 = 1;
+    for (unsigned j = 0; j < g->ncheats; j++) {
+        const uint8_t *nm = g->cheat[j].name;
+        if (nm[0] < 2u) { use_b2 = 0; break; }
+        const unsigned h = (((uint32_t)nm[1] * 31u) ^ (uint32_t)nm[2]) & 511u;
+        b2[h >> 5] |= 1u << (h & 31u);
+    }
     for (unsigned i = 0; i < nl; i++) {
         if (s_type[i] != L_COMMENT) continue;
         const char *t; unsigned n;
         comment_text(&s_line[i], &t, &n);
+        if (use_b2) {
+            if (n < 2u) continue;
+            const unsigned h = (((uint32_t)(uint8_t)t[0] * 31u) ^ (uint32_t)(uint8_t)t[1]) & 511u;
+            if (!((b2[h >> 5] >> (h & 31u)) & 1u)) continue;
+        }
         for (unsigned j = 0; j < g->ncheats; j++) {
             const gs_cheat_t *c = &g->cheat[j];
             int hit = 0;
